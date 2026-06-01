@@ -3,6 +3,9 @@
 #include <unordered_map>
 #include <sys/types.h>
 
+// 前置声明
+class ThreadPool;
+
 extern std::unordered_map<std::string, std::string> mime_types;
 
 // 从原始 HTTP 请求中解析出 方法、URL、HTTP 版本
@@ -25,6 +28,9 @@ void sendResponseHead(int fd, int code, const std::string& content_type, off_t c
 // 将文件内容通过 fd 发送给客户端（使用 mmap 提高性能）
 // 成功返回 true
 bool sendFile(int fd, const std::string& file_path, off_t file_size);
+
+// 在线程池工作线程中执行：读取文件内容、构造完整响应、放入发送队列
+void generateGetResponse(int fd, const std::string& url);
 
 // keep-alive连接
 class HttpConnection{

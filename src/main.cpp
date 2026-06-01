@@ -4,6 +4,7 @@
 #include "logger.h"
 #include "config.h"
 #include "threadpool.h"
+#include "async_response.h"
 
 #include <iostream>      // std::cout, std::cerr
 #include <cstring>       // C 风格字符串
@@ -12,10 +13,12 @@
 #include <netinet/in.h>  // sockaddr_in, htons(), INADDR_ANY
 #include <sys/epoll.h>   // epoll
 
+// 全局线程池指针，供 http.cpp 使用
+ThreadPool* g_pool = nullptr;
 
 int main(){
 
-	// ---------加载配置---------
+	// ----------------------------加载配置--------------------------
 	Config config;
 	if (!config.loadFile("config.ini")) {
         std::cerr << "配置文件加载失败，将使用默认参数\n";
@@ -26,10 +29,10 @@ int main(){
 	WEB_ROOT = config.getString("web_root", "./resources");
 	CONNECTION_TIMEOUT = config.getInt("timeout", 10);
 
-	// --------日志系统----------
+	// ---------------------------日志系统--------------------------
 	Logger::getInstance().init("./server.log");
 
-	// ---------获取fd----------
+	// ----------------------------获取fd---------------------------
 	int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
 	if(listen_fd == -1){
 		std::cerr << "socket 创建失败\n";
@@ -59,7 +62,7 @@ int main(){
 	std::cout << "服务器启动，监听端口 " << PORT << " ...\n";
 	LOG("服务器启动，监听端口 " + std::to_string(PORT));
 
-	// ----------EPOLL---------
+	// --------------------------EPOLL--------------------------
 	int epoll_fd = epoll_create1(0);
 	if(epoll_fd == -1){
 		std::cerr << "epoll 创建失败\n";
@@ -83,19 +86,39 @@ int main(){
 	const int MAX_EVENTS = 64;
 	epoll_event events[MAX_EVENTS];
 
-	// ----------创建线程池-----------
+	// --------------------------创建线程池-------------------------
 	ThreadPool pool(threads);
+	g_pool = &pool;
 
-	// ----------fd->HttpConnection映射------------
+	// -------------------------初始化异步系统----------------------
+	int event_fd = g_responseQueue.init();
+	if (event_fd == -1) {
+        std::cerr << "异步响应初始化失败\n";
+        close(listen_fd);
+        close(epoll_fd);
+        return 1;
+    }
+
+    // 将 event_fd 注册到 epoll（关注可读事件）
+	epoll_event ev_resp{};
+	ev_resp.events = EPOLLIN;
+	ev_resp.data.fd = event_fd;
+	if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, event_fd, &ev_resp) == -1) {
+        std::cerr << "无法将 eventfd 加入 epoll\n";
+        close(event_fd);
+        close(listen_fd);
+        close(epoll_fd);
+        return 1;
+    }
+
+	// ---------------------fd->HttpConnection映射-------------------
 	std::unordered_map<int, HttpConnection> connections;
 
 	while(1){
 
 		int nfds = epoll_wait(epoll_fd, events, MAX_EVENTS, 1000);
 
-		if(nfds < 0){
-			continue;
-		}
+		if(nfds < 0)	continue;
 
 		tick();
 
@@ -103,14 +126,19 @@ int main(){
 
 			int fd = events[i].data.fd;
 
+			// ---- 异步响应通知 ----
+			if(fd == event_fd){
+
+				processResponse();
+				continue;
+			}
+
 			if(listen_fd == fd){
 
 				int client_fd = accept(listen_fd, nullptr, nullptr);
 
-				if(client_fd == -1){
-					continue;
-				}
-
+				if(client_fd == -1)		continue;
+				
 				setNonBlocking(client_fd);
 
 				ev.events = EPOLLIN;
@@ -146,6 +174,7 @@ int main(){
 		}
 	}
 
+	close(event_fd);
 	close(listen_fd);
 	close(epoll_fd);
 	

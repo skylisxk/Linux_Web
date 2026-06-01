@@ -9,6 +9,11 @@
 #include <iostream>
 #include <sys/socket.h>
 #include "timer.h"
+#include "async_response.h"
+#include "threadpool.h"
+
+// 全局线程池指针，由 main.cpp 初始化
+extern ThreadPool* g_pool;
 
 // 根据文件扩展名返回对应的 Content-Type
 std::unordered_map<std::string, std::string> mime_types = {
@@ -128,6 +133,60 @@ void sendResponseHead(int fd, int code, const std::string& content_type, off_t c
 		send(fd, head.c_str(), head.size(), 0);
 }
 
+// 在线程池工作线程中执行：读取文件内容、构造完整响应、放入发送队列
+void generateGetResponse(int fd, const std::string& url){
+
+	std::string file_path;
+    if (!getFilePath(url, file_path)) {
+        sendError(fd, 403, "Forbidden");
+        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 403");
+        return;
+    }
+
+    struct stat file_stat;
+    if (stat(file_path.c_str(), &file_stat) < 0 || !S_ISREG(file_stat.st_mode)) {
+        sendError(fd, 404, "Not Found");
+        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 404");
+        return;
+    }
+
+    // 构造响应头
+    std::string response;
+    std::string content_type = getMimeType(file_path);
+    response = "HTTP/1.1 200 OK\r\n"
+               "Content-Type: " + content_type + "\r\n"
+               "Content-Length: " + std::to_string(file_stat.st_size) + "\r\n"
+               "Connection: keep-alive\r\n"
+               "\r\n";
+
+    // 打开并用 mmap 映射文件
+    int src_fd = open(file_path.c_str(), O_RDONLY);
+    if (src_fd < 0) {
+        sendError(fd, 500, "Internal Server Error");
+        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
+        return;
+    }
+
+    void* file_addr = mmap(nullptr, file_stat.st_size, PROT_READ, MAP_PRIVATE, src_fd, 0);
+    close(src_fd);   // 映射完成后即可关闭文件描述符
+
+    if (file_addr == MAP_FAILED) {
+        sendError(fd, 500, "Internal Server Error");
+        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
+        return;
+    }
+
+    // 追加文件内容到响应
+    response.append(static_cast<const char*>(file_addr), file_stat.st_size);
+    munmap(file_addr, file_stat.st_size);
+
+    // 放入发送队列，由主线程统一发送
+	enqueueResponse(fd, response);
+
+	LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 200 " +
+        std::to_string(file_stat.st_size) + "字节 (入队)");
+	
+}
 
 /* ----------------------HTTPCONNECTION ------------------------ */
 HttpConnection::HttpConnection(int fd){
@@ -268,42 +327,62 @@ bool HttpConnection::tryParseBody(int content_length, std::string& body){
 
 void HttpConnection::handleGET(const std::string& url){
 
-	std::string file_path;
+	if(g_pool){
 
-	if (!getFilePath(url, file_path)) {
-        sendError(fd, 403, "Forbidden");
-        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 403");
-        return;
-    }
+		// 将文件读取、mmap、构造响应交给工作线程
+		g_pool->submit([fd = this->fd, url](){
+			generateGetResponse(fd, url);
+		});
 
-    struct stat file_stat;
-    if (stat(file_path.c_str(), &file_stat) < 0 || !S_ISREG(file_stat.st_mode)) {
-        sendError(fd, 404, "Not Found");
-        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 404");
-        return;
-    }
+	}
+	else{
 
-    if (!sendFile(fd, file_path, file_stat.st_size)) {
-        sendError(fd, 500, "Internal Server Error");
-        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
-        return;
-    }
+		// 当线程池不可用时
+		std::string file_path;
+		if (!getFilePath(url, file_path)) {
+            sendError(fd, 403, "Forbidden");
+            return;
+        }
 
-    LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 200 " +
-        std::to_string(file_stat.st_size) + "字节");
+        struct stat file_stat;
+        if (stat(file_path.c_str(), &file_stat) < 0 || !S_ISREG(file_stat.st_mode)) {
+            sendError(fd, 404, "Not Found");
+            return;
+        }
+        // 直接同步发送文件（阻塞主线程，仅作回退）
+        sendResponseHead(fd, 200, getMimeType(file_path), file_stat.st_size);
+        int src_fd = open(file_path.c_str(), O_RDONLY);
+
+		if(src_fd >= 0){
+
+			void* addr = mmap(nullptr, file_stat.st_size, PROT_READ, MAP_PRIVATE, src_fd, 0);
+            close(src_fd);
+
+            if (addr != MAP_FAILED) {
+
+                send(fd, static_cast<const char*>(addr), file_stat.st_size, 0);
+                munmap(addr, file_stat.st_size);
+				
+			}
+		}
+	}
+	
 }
 
 void HttpConnection::handlePOST(const std::string& url, const std::string& body){
 
-	// 构造json响应，把客户端的数据原样返回
-	std::string response_body = "{\"status\":\"ok\",\"url\":\"" + url 
-									+ "\",\"received\":\"" + body + "\"}";
+	// POST 处理简单，直接构造响应并发送（无阻塞 I/O）
+    std::string response_body = "{\"status\":\"ok\",\"url\":\"" + url +
+                                "\",\"received\":\"" + body + "\"}";
+    std::string response = "HTTP/1.1 200 OK\r\n"
+                           "Content-Type: application/json\r\n"
+                           "Content-Length: " + std::to_string(response_body.size()) + "\r\n"
+                           "Connection: keep-alive\r\n"
+                           "\r\n" + response_body;
 
-	// 发送http响应头
-	sendResponseHead(fd, 200, "application/json", response_body.size());
-	send(fd, response_body.c_str(), response_body.size(), 0);
-
-	LOG("POST fd=" + std::to_string(fd) + " " + url + " -> 200 " +
-        std::to_string(body.size()) + "字节body");
+    // 主线程直接发送，不经过队列（POST 无耗时操作）
+    send(fd, response.c_str(), response.size(), 0);
+    LOG("POST fd=" + std::to_string(fd) + " " + url + " -> 200 " +
+        std::to_string(body.size()) + "字节");
 
 }
