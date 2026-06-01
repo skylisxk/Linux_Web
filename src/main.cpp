@@ -117,7 +117,7 @@ int main(){
 				ev.data.fd = client_fd;
 				epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &ev);
 
-				// 创建connection对象
+				// 创建connection对象,第二个client_fd作为为参数传给httpConnection
 				connections.emplace(client_fd, client_fd);
 
 				LOG("新链接fd=" + std::to_string(client_fd));

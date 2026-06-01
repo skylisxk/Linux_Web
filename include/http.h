@@ -51,10 +51,21 @@ private:
     // 尝试从 read_buffer 中解析出一个完整的 HTTP 请求
     bool tryParseRequest(std::string& method,
                          std::string& url,
-                         std::string& version);
+                         std::string& version,
+                        int& content_length);
 
     // 处理一个完整的 HTTP 请求
     void processRequest(const std::string& method,
                         const std::string& url,
-                        const std::string& version);
+                        const std::string& version,
+                        int content_length);
+
+    // 处理 GET 请求
+    void handleGET(const std::string& url);
+
+    // 返回 true 表示成功读取了完整的 body
+    bool tryParseBody(int content_length, std::string& body);
+
+    // 处理 POST 请求
+    void handlePOST(const std::string& url, const std::string& body);
 };

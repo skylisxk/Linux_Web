@@ -147,6 +147,7 @@ void HttpConnection::refreshTimer(){
 
 bool HttpConnection::handleRead(){
 
+	// 将数据读到buf
 	char buf[4096];
 	ssize_t n = recv(fd, buf, sizeof(buf)-1, 0);
 
@@ -154,27 +155,30 @@ bool HttpConnection::handleRead(){
         return false;   // 客户端关闭连接
     }
 
+	// 	追加到读缓冲区
 	read_buffer.append(buf, n);
 	refreshTimer();
 
 	while(1){
 
 		std::string method, url, version;
+		int content_length = 0;
+
 		// 没有一个完整的请求，等下次 recv
-		if (!tryParseRequest(method, url, version)) {
+		if (!tryParseRequest(method, url, version, content_length)) {
             break;   
         }
 
 		LOG("请求 fd=" + std::to_string(fd) + " " + url);
         std::cout << "处理请求: " << method << " " << url << std::endl;
 
-        processRequest(method, url, version);
+        processRequest(method, url, version, content_length);
 	}
 
 	return true;
 }
 
-bool HttpConnection::tryParseRequest(std::string& method, std::string& url, std::string& version){
+bool HttpConnection::tryParseRequest(std::string& method, std::string& url, std::string& version, int& content_length){
 
 	size_t header_end = read_buffer.find("\r\n\r\n");
 	// 头部不完整
@@ -182,46 +186,124 @@ bool HttpConnection::tryParseRequest(std::string& method, std::string& url, std:
 		return false;
 	}
 
-	std::string header = read_buffer.substr(0, header_end+2);
+	// 取出头部，并解析
+	std::string header = read_buffer.substr(0, header_end+4);
 	if (!parseRequestLine(header, method, url, version)) {
         sendError(fd, 400, "Bad Request");
         read_buffer.clear();
         return false;
     }
 
+	// 把头部的长度从字符串里面提取出来
+	size_t pos = header.find("Content-Length:");
+
+	if(pos != std::string::npos){
+
+		size_t end = header.find("\r\n", pos);
+		// 15表示从空格开始
+		std::string len_str = header.substr(pos+15, end-pos-15);
+
+		// 去除头尾空白
+		size_t first = len_str.find_first_not_of(" \t");
+		size_t last = len_str.find_last_not_of(" \t");
+
+        if (first != std::string::npos) {
+            len_str = len_str.substr(first, last - first + 1);
+        }
+
+        content_length = std::stoi(len_str);
+	}
+
 	// 从缓冲区移除已经处理的请求
 	read_buffer.erase(0, header_end+4);
 	return true;
 }
 
-void HttpConnection::processRequest(const std::string& method, const std::string& url, const std::string& version){
+void HttpConnection::processRequest(const std::string& method, const std::string& url, const std::string& version, int content_length){
 
-	if (method != "GET") {
-        sendError(fd, 405, "Method Not Allowed");
+	if(method == "GET"){
+
+		handleGET(url);
+
+	}
+	else if (method == "POST"){
+
+		std::string body;
+		if (!tryParseBody(content_length, body)) {
+            sendError(fd, 400, "Bad Request (body不完整)");
+            LOG("POST fd=" + std::to_string(fd) + " " + url + " -> 400");
+            return;
+        }
+
+        handlePOST(url, body);
+		
+	}
+	else{
+
+		sendError(fd, 405, "Method Not Allowed");
         LOG("请求 fd=" + std::to_string(fd) + " " + url + " -> 405");
-        return;
+
+	}
+}
+
+bool HttpConnection::tryParseBody(int content_length, std::string& body){
+
+	// 没有请求内容，返回true
+	if(content_length <= 0){
+		body.clear();
+		return true;
+	}
+
+	// 如果缓冲区里数据不够，等待下次 recv
+    if (read_buffer.size() < static_cast<size_t>(content_length)) {
+        return false;
     }
 
-    std::string file_path;
-    if (!getFilePath(url, file_path)) {
+	// 读取body
+	body = read_buffer.substr(0, content_length);
+
+	read_buffer.erase(0, content_length);
+	return true;
+}
+
+void HttpConnection::handleGET(const std::string& url){
+
+	std::string file_path;
+
+	if (!getFilePath(url, file_path)) {
         sendError(fd, 403, "Forbidden");
-        LOG("请求 fd=" + std::to_string(fd) + " " + url + " -> 403");
+        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 403");
         return;
     }
 
     struct stat file_stat;
     if (stat(file_path.c_str(), &file_stat) < 0 || !S_ISREG(file_stat.st_mode)) {
         sendError(fd, 404, "Not Found");
-        LOG("请求 fd=" + std::to_string(fd) + " " + url + " -> 404");
+        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 404");
         return;
     }
 
     if (!sendFile(fd, file_path, file_stat.st_size)) {
         sendError(fd, 500, "Internal Server Error");
-        LOG("请求 fd=" + std::to_string(fd) + " " + url + " -> 500");
+        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
         return;
     }
 
-    LOG("请求 fd=" + std::to_string(fd) + " " + url + " -> 200 " +
+    LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 200 " +
         std::to_string(file_stat.st_size) + "字节");
+}
+
+void HttpConnection::handlePOST(const std::string& url, const std::string& body){
+
+	// 构造json响应，把客户端的数据原样返回
+	std::string response_body = "{\"status\":\"ok\",\"url\":\"" + url 
+									+ "\",\"received\":\"" + body + "\"}";
+
+	// 发送http响应头
+	sendResponseHead(fd, 200, "application/json", response_body.size());
+	send(fd, response_body.c_str(), response_body.size(), 0);
+
+	LOG("POST fd=" + std::to_string(fd) + " " + url + " -> 200 " +
+        std::to_string(body.size()) + "字节body");
+
 }
