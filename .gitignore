@@ -1,0 +1,12 @@
+# 编译产物
+obj/
+server
+*.o
+
+# 日志文件
+*.log
+
+# 编辑器
+.vscode/
+*.swp
+*.swo

@@ -1,0 +1,60 @@
+#pragma once
+#include <string>
+#include <unordered_map>
+#include <sys/types.h>
+
+extern std::unordered_map<std::string, std::string> mime_types;
+
+// 从原始 HTTP 请求中解析出 方法、URL、HTTP 版本
+// 返回 true 表示解析成功
+bool parseRequestLine(const std::string& request,
+                      std::string& method,
+                      std::string& url,
+                      std::string& version);
+
+// 根据 URL 获取文件路径，并进行安全检查
+// 成功返回 true，同时通过 file_path 传出真实路径
+bool getFilePath(const std::string& url, std::string& file_path);
+
+// 根据文件扩展名获取 MIME 类型
+std::string getMimeType(const std::string& file_path);
+
+// 发送 HTTP 响应头
+void sendResponseHead(int fd, int code, const std::string& content_type, off_t content_length);
+
+// 将文件内容通过 fd 发送给客户端（使用 mmap 提高性能）
+// 成功返回 true
+bool sendFile(int fd, const std::string& file_path, off_t file_size);
+
+// keep-alive连接
+class HttpConnection{
+
+public:
+    
+    explicit HttpConnection(int fd);
+    ~HttpConnection();
+
+    // 返回 true 表示连接仍然存活，返回 false 表示需要关闭
+    bool handleRead();
+
+    // 获取连接的fd
+    int getFd() const {return fd;};
+
+    // 刷新该连接的定时器（收到新数据时调用）
+    void refreshTimer();
+
+private:
+
+    int fd;
+    std::string read_buffer;
+
+    // 尝试从 read_buffer 中解析出一个完整的 HTTP 请求
+    bool tryParseRequest(std::string& method,
+                         std::string& url,
+                         std::string& version);
+
+    // 处理一个完整的 HTTP 请求
+    void processRequest(const std::string& method,
+                        const std::string& url,
+                        const std::string& version);
+};
