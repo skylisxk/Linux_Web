@@ -10,3 +10,6 @@ server
 .vscode/
 *.swp
 *.swo
+
+# CMake
+build/
