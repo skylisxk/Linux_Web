@@ -12,11 +12,27 @@
 #include <sys/socket.h>  // socket(), bind(), listen(), accept(), setsockopt()
 #include <netinet/in.h>  // sockaddr_in, htons(), INADDR_ANY
 #include <sys/epoll.h>   // epoll
+#include <csignal>
 
 // 全局线程池指针，供 http.cpp 使用
 ThreadPool* g_pool = nullptr;
 
+// 信号变量,原子操作
+// running变量保留在内存中，这样信号函数可以修改
+volatile sig_atomic_t running = 1;
+
+// 信号处理函数：收到 SIGINT/SIGTERM 时设置 running 为 0
+void signalHandler(int) {
+    running = 0;
+}
+
 int main(){
+
+	// 防止一个客户端异常断开导致整个服务器崩溃
+	signal(SIGPIPE, SIG_IGN);
+	// 关闭信号， SIGINT表示ctrl+c， SIGNTERM kill<pid>
+	signal(SIGINT, signalHandler);
+	signal(SIGTERM, signalHandler);
 
 	// ----------------------------加载配置--------------------------
 	Config config;
@@ -26,6 +42,8 @@ int main(){
 	// 获取配置的值
 	int PORT = config.getInt("port", 8080);
 	int threads = config.getInt("threads", 4);
+	int poll_queueLength = config.getInt("poll_queueLength", 10);
+	int poll_waitTime = config.getInt("poll_waitTime", 10);
 	WEB_ROOT = config.getString("web_root", "./resources");
 	CONNECTION_TIMEOUT = config.getInt("timeout", 10);
 
@@ -53,13 +71,14 @@ int main(){
         return 1;
 	}
 
-	if(listen(listen_fd, 5) == -1){
+	// 高并发时设置为1024
+	if(listen(listen_fd, poll_queueLength) == -1){
 		std::cerr << "listen 失败\n";
         close(listen_fd);
         return 1;
 	}
 
-	std::cout << "服务器启动，监听端口 " << PORT << " ...\n";
+	//std::cout << "服务器启动，监听端口 " << PORT << " ...\n";
 	LOG("服务器启动，监听端口 " + std::to_string(PORT));
 
 	// --------------------------EPOLL--------------------------
@@ -99,7 +118,7 @@ int main(){
         return 1;
     }
 
-    // 将 event_fd 注册到 epoll（关注可读事件）
+    // 将 event_fd 注册到 epoll，监视 event_fd
 	epoll_event ev_resp{};
 	ev_resp.events = EPOLLIN;
 	ev_resp.data.fd = event_fd;
@@ -114,11 +133,17 @@ int main(){
 	// ---------------------fd->HttpConnection映射-------------------
 	std::unordered_map<int, HttpConnection> connections;
 
-	while(1){
+	while(running){
 
-		int nfds = epoll_wait(epoll_fd, events, MAX_EVENTS, 1000);
+		int nfds = epoll_wait(epoll_fd, events, MAX_EVENTS, poll_waitTime);
 
-		if(nfds < 0)	continue;
+		if(nfds < 0){
+
+			// 信号中断发生时
+			if(errno == EINTR)	continue;
+
+			break;
+		}
 
 		tick();
 
@@ -137,7 +162,16 @@ int main(){
 
 				int client_fd = accept(listen_fd, nullptr, nullptr);
 
-				if(client_fd == -1)		continue;
+				if(client_fd == -1){
+
+					// 无数据可读，或不可写
+					if(errno == EAGAIN || errno == EWOULDBLOCK)		continue;
+				
+					// fd关闭时退出循环
+					if(!running)	break;
+
+					continue;
+				}
 				
 				setNonBlocking(client_fd);
 
@@ -149,7 +183,7 @@ int main(){
 				connections.emplace(client_fd, client_fd);
 
 				LOG("新链接fd=" + std::to_string(client_fd));
-                std::cout << "新连接: fd=" << client_fd << "\n";
+                //std::cout << "新连接: fd=" << client_fd << "\n";
 
 			}
 
@@ -166,7 +200,7 @@ int main(){
 				bool alive = it->second.handleRead();
 
 				if (!alive) {
-                    std::cout << "连接关闭: fd=" << fd << "\n";
+                    //std::cout << "连接关闭: fd=" << fd << "\n";
                     connections.erase(it);
                     // close 在 HttpConnection 析构中自动调用
                 }
@@ -174,9 +208,64 @@ int main(){
 		}
 	}
 
-	close(event_fd);
+	// 关闭
+	std::cout << "正在关闭服务器..." << std::endl;
 	close(listen_fd);
+	std::cout << "等待现有连接完成（最多5秒）..." << std::endl;
+	
+	auto shutdown_start = std::chrono::steady_clock::now();
+
+	while(!connections.empty()){
+
+		// 先处理完剩下的事件
+		int nfds = epoll_wait(epoll_fd, events, MAX_EVENTS, 100);
+
+		if(nfds > 0){
+
+			for(int i = 0; i < nfds; i++){
+
+				int fd = events[i].data.fd;
+
+				if(fd == event_fd){
+
+					processResponse();
+
+				}
+				else{
+
+					auto it = connections.find(fd);
+
+					if(it != connections.end()){
+
+						bool alive = it->second.handleRead();
+
+						if(!alive){
+
+							connections.erase(it);
+						}
+					}
+				}
+			}
+		}
+
+		// 检查超时
+		auto elapsed = std::chrono::steady_clock::now() - shutdown_start;
+
+		if (std::chrono::duration_cast<std::chrono::seconds>(elapsed).count() > 5) {
+            
+			std::cout << "强制关闭所有连接" << std::endl;
+            connections.clear();  // 触发 HttpConnection 析构，关闭 fd
+            
+			break;
+        }
+	}
+
+	Logger::getInstance().stop();
+
+	close(event_fd);
 	close(epoll_fd);
+
+	std::cout << "服务器已关闭" << std::endl;
 	
 	return 0;
 }

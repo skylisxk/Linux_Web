@@ -24,5 +24,26 @@ void sendError(int fd, int code, const std::string& message) {
         "Connection: close\r\n"
         "\r\n" + body;
 
-    send(fd, response.c_str(), response.size(), 0);
+    sendAll(fd, response.c_str(), response.size());
+}
+
+// 确保发送全部数据，应对 send() 可能只发一部分的情况
+bool sendAll(int fd, const char* data, size_t len){
+
+    size_t total = 0;
+
+    while(total < len){
+
+        // 发送total后，总发送量就减少total
+        ssize_t n = ::send(fd, data+total, len-total, 0);
+
+        if (n <= 0) {
+            // n == 0：对方关闭连接；n < 0：出错
+            return false;
+        }
+
+        total += n;
+    }
+
+    return true;
 }

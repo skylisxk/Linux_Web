@@ -6,6 +6,8 @@
 // 前置声明
 class ThreadPool;
 
+static constexpr size_t MAX_HEADER_SIZE = 8192;  // 请求头最大 8KB
+
 extern std::unordered_map<std::string, std::string> mime_types;
 
 // 从原始 HTTP 请求中解析出 方法、URL、HTTP 版本

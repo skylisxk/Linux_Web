@@ -101,7 +101,7 @@ bool sendFile(int fd, const std::string& file_path, off_t file_size){
 	// 发送响应头
 	sendResponseHead(fd, 200, getMimeType(file_path), file_size);
 	// 发送文件内容
-	send(fd, static_cast<const char*>(file_addr), file_size, 0);
+	sendAll(fd, static_cast<const char*>(file_addr), file_size);
 
 	// 解除映射
 	munmap(file_addr, file_size);
@@ -130,13 +130,14 @@ void sendResponseHead(int fd, int code, const std::string& content_type, off_t c
         "Connection: keep-alive\r\n"
         "\r\n";
 
-		send(fd, head.c_str(), head.size(), 0);
+		sendAll(fd, head.c_str(), head.size());
 }
 
 // 在线程池工作线程中执行：读取文件内容、构造完整响应、放入发送队列
 void generateGetResponse(int fd, const std::string& url){
 
 	std::string file_path;
+	// 检查文件路径
     if (!getFilePath(url, file_path)) {
         sendError(fd, 403, "Forbidden");
         LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 403");
@@ -144,6 +145,7 @@ void generateGetResponse(int fd, const std::string& url){
     }
 
     struct stat file_stat;
+	// 检查文件是否存在
     if (stat(file_path.c_str(), &file_stat) < 0 || !S_ISREG(file_stat.st_mode)) {
         sendError(fd, 404, "Not Found");
         LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 404");
@@ -216,6 +218,14 @@ bool HttpConnection::handleRead(){
 
 	// 	追加到读缓冲区
 	read_buffer.append(buf, n);
+
+
+	// 防止发送超大头部耗尽内存
+    if (read_buffer.size() > MAX_HEADER_SIZE) {
+        std::cerr << "请求头过大，断开连接 fd=" << fd << std::endl;
+        return false;
+    }
+
 	refreshTimer();
 
 	while(1){
@@ -229,7 +239,7 @@ bool HttpConnection::handleRead(){
         }
 
 		LOG("请求 fd=" + std::to_string(fd) + " " + url);
-        std::cout << "处理请求: " << method << " " << url << std::endl;
+        //std::cout << "处理请求: " << method << " " << url << std::endl;
 
         processRequest(method, url, version, content_length);
 	}
@@ -328,9 +338,12 @@ bool HttpConnection::tryParseBody(int content_length, std::string& body){
 void HttpConnection::handleGET(const std::string& url){
 
 	if(g_pool){
+		
+		//std::cout << "-----线程工作-----" << std::endl;
 
 		// 将文件读取、mmap、构造响应交给工作线程
 		g_pool->submit([fd = this->fd, url](){
+			//在工作线程中执行
 			generateGetResponse(fd, url);
 		});
 
@@ -360,9 +373,9 @@ void HttpConnection::handleGET(const std::string& url){
 
             if (addr != MAP_FAILED) {
 
-                send(fd, static_cast<const char*>(addr), file_stat.st_size, 0);
+                sendAll(fd, static_cast<const char*>(addr), file_stat.st_size);
                 munmap(addr, file_stat.st_size);
-				
+
 			}
 		}
 	}
@@ -381,7 +394,7 @@ void HttpConnection::handlePOST(const std::string& url, const std::string& body)
                            "\r\n" + response_body;
 
     // 主线程直接发送，不经过队列（POST 无耗时操作）
-    send(fd, response.c_str(), response.size(), 0);
+    sendAll(fd, response.c_str(), response.size());
     LOG("POST fd=" + std::to_string(fd) + " " + url + " -> 200 " +
         std::to_string(body.size()) + "字节");
 

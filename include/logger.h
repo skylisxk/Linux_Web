@@ -17,6 +17,7 @@
         oss << message; \
         Logger::getInstance().log(oss.str()); \
     } while(0)
+// #define LOG(message) do { } while(0)  // 压测时关闭日志
 
 //单例模式，异步日志，线程日志定期写入文件
 class Logger{

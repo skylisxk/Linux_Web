@@ -61,6 +61,7 @@ bool Config::loadFile(const std::string& filePath){
         return true;
 
     }
+    return false;
 }
 
 std::string Config::getString(const std::string& key, const std::string& default_value) const{

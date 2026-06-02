@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <cstring>
 #include <sys/socket.h>
+#include "utils.h"
 
 // 全局的实例
 ResponseQueue g_responseQueue;
@@ -16,7 +17,7 @@ ResponseTask::ResponseTask(int fd, std::string data){
 bool ResponseTask::send() const {
 
     // 调用c++库的send函数
-    ssize_t ret = ::send(fd, data.c_str(), data.size(), 0);
+    ssize_t ret = sendAll(fd, data.c_str(), data.size());
     if (ret < 0) {
             std::cerr << "发送响应失败 fd=" << fd << std::endl;
             ::close(fd);   // 发送失败，关闭连接

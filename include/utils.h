@@ -9,3 +9,5 @@ extern std::string WEB_ROOT;
 void setNonBlocking(int fd);
 
 void sendError(int fd, int code, const std::string& message);
+
+bool sendAll(int fd, const char* data, size_t len);
