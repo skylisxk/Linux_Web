@@ -32,7 +32,10 @@ void sendResponseHead(int fd, int code, const std::string& content_type, off_t c
 bool sendFile(int fd, const std::string& file_path, off_t file_size);
 
 // 在线程池工作线程中执行：读取文件内容、构造完整响应、放入发送队列
-void generateGetResponse(int fd, const std::string& url);
+void generateGetResponse(int fd, const std::string& url, bool send_body);
+
+// 生成目录列表的 HTML 页面
+std::string generateDirectoryListing(const std::string& dir_path, const std::string& url);
 
 // keep-alive连接
 class HttpConnection{
@@ -76,4 +79,10 @@ private:
 
     // 处理 POST 请求
     void handlePOST(const std::string& url, const std::string& body);
+
+    // 处理head请求
+    void handleHEAD(const std::string& url);    
+
+    // 生成目录列表
+    void handleDirectory(const std::string& dir_path, const std::string& url);
 };

@@ -11,6 +11,8 @@
 #include "timer.h"
 #include "async_response.h"
 #include "threadpool.h"
+#include <dirent.h>
+#include <algorithm>
 
 // 全局线程池指针，由 main.cpp 初始化
 extern ThreadPool* g_pool;
@@ -134,7 +136,7 @@ void sendResponseHead(int fd, int code, const std::string& content_type, off_t c
 }
 
 // 在线程池工作线程中执行：读取文件内容、构造完整响应、放入发送队列
-void generateGetResponse(int fd, const std::string& url){
+void generateGetResponse(int fd, const std::string& url, bool send_body){
 
 	std::string file_path;
 	// 检查文件路径
@@ -153,41 +155,124 @@ void generateGetResponse(int fd, const std::string& url){
     }
 
     // 构造响应头
-    std::string response;
-    std::string content_type = getMimeType(file_path);
-    response = "HTTP/1.1 200 OK\r\n"
-               "Content-Type: " + content_type + "\r\n"
-               "Content-Length: " + std::to_string(file_stat.st_size) + "\r\n"
-               "Connection: keep-alive\r\n"
-               "\r\n";
+    std::string response_head =
+		"HTTP/1.1 200 OK\r\n"
+        "Content-Type: " + getMimeType(file_path) + "\r\n"
+        "Content-Length: " + std::to_string(file_stat.st_size) + "\r\n"
+        "Connection: keep-alive\r\n"
+        "\r\n";
 
-    // 打开并用 mmap 映射文件
-    int src_fd = open(file_path.c_str(), O_RDONLY);
-    if (src_fd < 0) {
-        sendError(fd, 500, "Internal Server Error");
-        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
-        return;
-    }
+	// 需要发送正文时
+	if(send_body){
 
-    void* file_addr = mmap(nullptr, file_stat.st_size, PROT_READ, MAP_PRIVATE, src_fd, 0);
-    close(src_fd);   // 映射完成后即可关闭文件描述符
+		// 拼接正文
+		int src_fd = open(file_path.c_str(), O_RDONLY);
+		if (src_fd < 0) {
+			sendError(fd, 500, "Internal Server Error");
+			LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
+			return;
+		}
 
-    if (file_addr == MAP_FAILED) {
-        sendError(fd, 500, "Internal Server Error");
-        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
-        return;
-    }
+		// 打开并用 mmap 映射文件
+		void* file_addr = mmap(nullptr, file_stat.st_size, PROT_READ, MAP_PRIVATE, src_fd, 0);
+		close(src_fd);   // 映射完成后即可关闭文件描述符
+		if (file_addr == MAP_FAILED) {
+			sendError(fd, 500, "Internal Server Error");
+			LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
+			return;
+		}
 
-    // 追加文件内容到响应
-    response.append(static_cast<const char*>(file_addr), file_stat.st_size);
-    munmap(file_addr, file_stat.st_size);
+		// 完整报文
+		std::string response;
+		response.reserve(response_head.size() + file_stat.st_size);
+		response += response_head;
+		// 追加文件内容到响应
+		response.append(static_cast<const char*>(file_addr), file_stat.st_size);
+		munmap(file_addr, file_stat.st_size);
 
-    // 放入发送队列，由主线程统一发送
-	enqueueResponse(fd, response);
+		// 放入发送队列，由主线程统一发送
+		enqueueResponse(fd, response);
+	}
+	else{
 
-	LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 200 " +
-        std::to_string(file_stat.st_size) + "字节 (入队)");
+		// 只发送head
+		enqueueResponse(fd, response_head);
+	}
+
+	LOG("fd=" + std::to_string(fd) + " " + url + " -> 200 " +
+        std::to_string(file_stat.st_size) + "字节 " + 
+		(send_body ? "(GET)" : "(HEAD)"));
 	
+}			
+
+// 生成目录列表的 HTML 页面, dir文件的路径，url浏览器请求路径
+std::string generateDirectoryListing(const std::string& dir_path, const std::string& url){
+
+	std::vector<std::string> entries;
+
+	// 打开目录
+    DIR* dir = opendir(dir_path.c_str());
+    if (dir == nullptr) {
+        return "";
+    }
+
+	// 读取目录的所有项
+	struct dirent* entry;
+
+	// 读取目录，如果为空说明读完了
+	while((entry = readdir(dir)) != nullptr){
+
+		// 文件名
+		std::string name = entry->d_name;
+
+		// 跳过 . 和 ..
+        if (name == "." || name == "..") 	continue;
+        // 如果是目录，在名字后面加 /
+        if (entry->d_type == DT_DIR) {
+            name += "/";
+        }
+
+		entries.push_back(name);
+	}
+
+	closedir(dir);
+
+	// 按字母序
+	std::sort(entries.begin(), entries.end());
+
+	// 确保 url 以 / 结尾
+    std::string base_url = url;
+    if (base_url.back() != '/') base_url += '/';
+
+    // 构造 HTML 页面
+    std::string html = "<!DOCTYPE html>\n"
+                       "<html>\n"
+                       "<head>\n"
+                       "<meta charset=\"UTF-8\">\n"
+                       "<title>Index of " + base_url + "</title>\n"
+                       "<style>\n"
+                       "body { font-family: sans-serif; }\n"
+                       "h1 { border-bottom: 1px solid #ccc; }\n"
+                       "a { text-decoration: none; }\n"
+                       "a:hover { text-decoration: underline; }\n"
+                       "table { width: 100%; }\n"
+                       "td { padding: 4px 8px; }\n"
+                       "</style>\n"
+                       "</head>\n"
+                       "<body>\n"
+                       "<h1>Index of " + base_url + "</h1>\n"
+                       "<table>\n";
+
+	for (const auto& name : entries) {
+        std::string link = base_url + name;
+        html += "<tr><td><a href=\"" + link + "\">" + name + "</a></td></tr>\n";
+    }
+
+    html += "</table>\n"
+            "</body>\n"
+            "</html>";
+
+	return html;
 }
 
 /* ----------------------HTTPCONNECTION ------------------------ */
@@ -307,6 +392,11 @@ void HttpConnection::processRequest(const std::string& method, const std::string
         handlePOST(url, body);
 		
 	}
+	else if(method == "HEAD"){
+
+		handleHEAD(url);
+
+	}
 	else{
 
 		sendError(fd, 405, "Method Not Allowed");
@@ -343,8 +433,69 @@ void HttpConnection::handleGET(const std::string& url){
 
 		// 将文件读取、mmap、构造响应交给工作线程
 		g_pool->submit([fd = this->fd, url](){
+
+			std::string file_path;
+            if (!getFilePath(url, file_path)) {
+                sendError(fd, 403, "Forbidden");
+                return;
+            }
+
+            struct stat file_stat;
+            if (stat(file_path.c_str(), &file_stat) < 0) {
+                sendError(fd, 404, "Not Found");
+                return;
+            }
+
+			// 如果是目录，浏览
+			if(S_ISDIR(file_stat.st_mode)){
+
+				// 先检查是否有默认index
+				std::string index_path = file_path;
+				if (index_path.back() != '/') index_path += '/';
+                index_path += "index.html";
+
+				struct stat index_stat;
+				
+				// S_ISREG 是普通文件
+				if(stat(index_path.c_str(), &index_stat) == 0 && S_ISREG(index_stat.st_mode)){
+
+					//有index,在工作线程中执行
+					generateGetResponse(fd, url, true);
+
+				}
+				else{
+
+					// 没有index,生成目录
+					std::string listing = generateDirectoryListing(file_path, url);
+					if (listing.empty()) {
+                        sendError(fd, 500, "Internal Server Error");
+                        return;
+                    }
+
+					std::string response =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/html; charset=UTF-8\r\n"
+                        "Content-Length: " + std::to_string(listing.size()) + "\r\n"
+                        "Connection: keep-alive\r\n"
+                        "\r\n" + listing;
+
+					enqueueResponse(fd, response);
+
+					LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 200 (目录列表)");
+					
+				}
+
+				return;
+			}
+
+			if(!S_ISREG(file_stat.st_mode)){
+				sendError(fd, 404, "Not Found");
+                return;
+			}
+
 			//在工作线程中执行
-			generateGetResponse(fd, url);
+			generateGetResponse(fd, url, true);
+			
 		});
 
 	}
@@ -397,5 +548,40 @@ void HttpConnection::handlePOST(const std::string& url, const std::string& body)
     sendAll(fd, response.c_str(), response.size());
     LOG("POST fd=" + std::to_string(fd) + " " + url + " -> 200 " +
         std::to_string(body.size()) + "字节");
+
+}
+
+void HttpConnection::handleHEAD(const std::string& url){
+
+	if(g_pool){
+
+		g_pool->submit([fd = this->fd, url](){
+			generateGetResponse(fd, url, false);
+		});
+	}
+	else{
+
+		// 同步回退：直接发送响应头
+        std::string file_path;
+        if (!getFilePath(url, file_path)) {
+            sendError(fd, 403, "Forbidden");
+            return;
+        }
+
+        struct stat file_stat;
+        if (stat(file_path.c_str(), &file_stat) < 0 || !S_ISREG(file_stat.st_mode)) {
+            sendError(fd, 404, "Not Found");
+            return;
+        }
+
+        std::string head = "HTTP/1.1 200 OK\r\n"
+                           "Content-Type: " + getMimeType(file_path) + "\r\n"
+                           "Content-Length: " + std::to_string(file_stat.st_size) + "\r\n"
+                           "Connection: keep-alive\r\n"
+                           "\r\n";
+
+        enqueueResponse(fd, head);
+    }
+	
 
 }
