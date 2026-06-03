@@ -32,7 +32,8 @@ void sendResponseHead(int fd, int code, const std::string& content_type, off_t c
 bool sendFile(int fd, const std::string& file_path, off_t file_size);
 
 // 在线程池工作线程中执行：读取文件内容、构造完整响应、放入发送队列
-void generateGetResponse(int fd, const std::string& url, const std::string& client_ip, bool send_body);
+void generateGetResponse(int fd, const std::string& url, const std::string& client_ip, 
+    const std::string& range, bool send_body);
 
 // 生成目录列表的 HTML 页面
 std::string generateDirectoryListing(const std::string& dir_path, const std::string& url);
@@ -92,4 +93,7 @@ private:
 
     // 处理 /favicon.ico 请求，若无图标则返回 204 No Content
     void handleFavicon();
+
+    // Range头部值，断点续传
+    std::string range_header;
 };

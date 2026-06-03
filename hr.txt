@@ -1,0 +1,147 @@
+浏览器
+│
+▼
+Epoll 主线程 (事件循环)
+│
+├─ 新连接 → accept → 注册到 Epoll + 创建 HttpConnection
+├─ 请求数据 → HttpConnection 解析 HTTP 请求
+│ │
+│ ├─ GET/HEAD → 提交到线程池
+│ │ 工作线程: stat/mmap → 构造响应
+│ │ eventfd 通知主线程 → 发送给客户端
+│ │
+│ └─ POST → 主线程直接处理
+│
+├─ 定时器 (小根堆) → 踢除空闲连接
+└─ 信号处理 → 优雅关闭
+
+text
+
+## 快速开始
+
+### 构建
+
+```bash
+mkdir -p build && cd build
+cmake .. && make -j$(nproc)
+运行
+bash
+cd ..
+./build/server
+配置
+编辑 config.ini：
+
+ini
+port=8080       # 监听端口
+threads=8       # 线程池大小
+web_root=./resources   # 静态文件根目录
+timeout=10      # 空闲连接超时（秒）
+测试
+bash
+# GET 请求
+curl http://127.0.0.1:8080/index.html
+
+# POST 请求
+curl -X POST http://127.0.0.1:8080/api/login \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  -d "username=tomy&password=123456"
+
+# HEAD 请求（只返回头部）
+curl -I http://127.0.0.1:8080/index.html
+
+# 目录浏览
+curl http://127.0.0.1:8080/testdir/
+性能测试
+使用 wrk 压测（10KB 静态文件，VMware 虚拟机 4 核 4GB）：
+
+并发连接数	QPS	平均延迟	最大延迟	成功率
+100	2,286	22.9ms	1.73s	100%
+500	3,653	48.9ms	953ms	100%
+测试命令：wrk -t4 -c100 -d30s http://127.0.0.1:8080/perf.html
+
+项目结构
+text
+mywebserver/
+├── include/              # 头文件
+│   ├── async_response.h  # 异步响应队列
+│   ├── config.h          # 配置文件解析
+│   ├── http.h            # HTTP 请求处理 + HttpConnection
+│   ├── logger.h          # 异步日志系统
+│   ├── threadpool.h      # 线程池
+│   ├── timer.h           # 定时器（小根堆）
+│   └── utils.h           # 工具函数
+├── src/                  # 源文件
+│   ├── async_response.cpp
+│   ├── config.cpp
+│   ├── http.cpp
+│   ├── logger.cpp
+│   ├── main.cpp          # 主循环 + Epoll 事件管理
+│   ├── threadpool.cpp
+│   ├── timer.cpp
+│   └── utils.cpp
+├── resources/            # 静态文件目录
+├── build/                # CMake 构建目录
+├── config.ini            # 配置文件
+├── CMakeLists.txt        # CMake 构建脚本
+└── README.md
+技术细节
+Epoll 水平触发 (LT)
+兼容性好，不易丢失事件
+
+每次有数据可读都会通知，代码更稳健
+
+mmap 零拷贝
+文件映射到内存后直接 send，减少一次 CPU 拷贝
+
+对比 read+write：少一次内核缓冲区到用户缓冲区的拷贝
+
+eventfd 异步通知
+线程池工作线程完成响应后，通过 eventfd 唤醒主线程
+
+主线程在 epoll_wait 中监听 eventfd，收到通知后批量发送响应
+
+小根堆定时器
+堆顶始终是最早超时的连接
+
+O(1) 获取最早超时节点，O(log n) 增删
+
+连接状态管理
+HttpConnection 维护读缓冲区，处理 TCP 分片到达
+
+close_after_write 标记防止发送失败后的连接泄露
+
+面试指南
+为什么用 Epoll 而不是 select/poll？
+select 有 fd 数量限制（1024），poll 需要遍历所有 fd（O(n)）
+
+epoll 使用红黑树 + 就绪链表，事件通知 O(1)，适合高并发
+
+mmap 为什么比 read 快？
+read 需要两次拷贝：磁盘 → 内核缓冲区 → 用户缓冲区
+
+mmap 直接将文件映射到进程地址空间，省去一次拷贝
+
+线程池为什么放在文件 I/O 而不是网络 I/O？
+网络 I/O 由 epoll 统一管理效率更高
+
+磁盘 I/O 可能阻塞，需要异步化
+
+小根堆定时器如何工作？
+每个连接设置过期时间 = 当前时间 + timeout
+
+堆顶始终是最近要超时的连接
+
+epoll_wait 设置短超时，定期检查堆顶是否过期
+
+License
+MIT
+
+text
+
+---
+
+## 提交
+
+```bash
+git add README.md resources/404.html resources/403.html src/utils.cpp
+git commit -m "添加自定义错误页面和完善 README"

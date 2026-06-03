@@ -136,7 +136,8 @@ void sendResponseHead(int fd, int code, const std::string& content_type, off_t c
 }
 
 // 在线程池工作线程中执行：读取文件内容、构造完整响应、放入发送队列
-void generateGetResponse(int fd, const std::string& url, const std::string& client_ip, bool send_body){
+void generateGetResponse(int fd, const std::string& url, const std::string& client_ip,
+						 const std::string& range, bool send_body){
 
 	std::string file_path;
 	// 检查文件路径
@@ -153,55 +154,119 @@ void generateGetResponse(int fd, const std::string& url, const std::string& clie
         return;
     }
 
-    // 构造响应头
-    std::string response_head =
-		"HTTP/1.1 200 OK\r\n"
-        "Content-Type: " + getMimeType(file_path) + "\r\n"
-        "Content-Length: " + std::to_string(file_stat.st_size) + "\r\n"
-        "Connection: keep-alive\r\n"
-        "\r\n";
+	// 处理range请求
+	off_t file_size = file_stat.st_size;
+	off_t start = 0, end = file_size - 1;
+	bool is_range = false;
 
-	// 需要发送正文时
-	if(send_body){
+	// range以bytes=开头
+	if(!range.empty() && range.find("bytes=") == 0){
 
-		// 拼接正文
-		int src_fd = open(file_path.c_str(), O_RDONLY);
-		if (src_fd < 0) {
-			sendError(fd, 500, "Internal Server Error");
-            LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 500 -");
-			return;
+		std::string range_val = range.substr(6); 		// 去掉 "bytes="
+		size_t dash_pos = range_val.find("-");			// -标志，用于划分
+
+		if(dash_pos != std::string::npos){
+
+			
+			std::string start_str = range_val.substr(0, dash_pos);		// - 前面
+			std::string end_str = range_val.substr(dash_pos+1);			// - 后面
+
+			// 类型转换
+			if (!start_str.empty()) 	start = std::stoll(start_str);
+            if (!end_str.empty())		end = std::stoll(end_str);
+
+			// 在文件范围内
+			if(start < file_size && end >= start){
+
+				// 确保end在文件末尾
+				if(end >= file_size)	end = file_size - 1;
+
+				is_range = true;
+
+			}
+			else{
+
+				// 范围无效
+				std::string resp = "HTTP/1.1 416 Range Not Satisfiable\t\n"
+									"Content-Range: bytes */" + std::to_string(file_size) + "\r\n"
+                                	"Connection: keep-alive\r\n\r\n";
+
+				enqueueResponse(fd, resp);
+
+				LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 416 -");
+				return;
+			}
 		}
-
-		// 打开并用 mmap 映射文件
-		void* file_addr = mmap(nullptr, file_stat.st_size, PROT_READ, MAP_PRIVATE, src_fd, 0);
-		close(src_fd);   // 映射完成后即可关闭文件描述符
-		if (file_addr == MAP_FAILED) {
-			sendError(fd, 500, "Internal Server Error");
-            LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 500 -");
-			return;
-		}
-
-		// 完整报文
-		std::string response;
-		response.reserve(response_head.size() + file_stat.st_size);
-		response += response_head;
-		// 追加文件内容到响应
-		response.append(static_cast<const char*>(file_addr), file_stat.st_size);
-		munmap(file_addr, file_stat.st_size);
-
-		// 放入发送队列，由主线程统一发送
-		enqueueResponse(fd, response);
-
-		LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 200 " + std::to_string(file_stat.st_size));
 
 	}
-	else{
 
-		// 只发送head
+	off_t content_length = is_range ? (end - start + 1) : file_size;
+	std::string content_type = getMimeType(file_path);
+
+    // 构造响应头
+    std::string response_head;
+    if (is_range) {
+
+        response_head = "HTTP/1.1 206 Partial Content\r\n"
+                        "Content-Type: " + content_type + "\r\n"
+                        "Content-Range: bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(file_size) + "\r\n"
+                        "Content-Length: " + std::to_string(content_length) + "\r\n"
+                        "Connection: keep-alive\r\n\r\n";
+
+    } 
+	else {
+
+        response_head = "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: " + content_type + "\r\n"
+                        "Content-Length: " + std::to_string(content_length) + "\r\n"
+                        "Connection: keep-alive\r\n\r\n";
+
+    }
+
+	// 不需要发送正文时
+	if(!send_body){
 		enqueueResponse(fd, response_head);
+        LOG(client_ip + " " + std::to_string(fd) + " \"HEAD " + url + "\" 200 " + std::to_string(content_length));
+        return;
+	}
 
-		LOG(client_ip + " " + std::to_string(fd) + " \"HEAD " + url + "\" 200 " + std::to_string(file_stat.st_size));
+	// 发送文件范围
+    int src_fd = open(file_path.c_str(), O_RDONLY);
+    if (src_fd < 0) {
+        sendError(fd, 500, "Internal Server Error");
+        LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 500 -");
+        return;
+    }
 
+	// 如果 Range 请求，用 mmap 映射整个文件，然后只取 start 开始的 content_length 字节
+    void* file_addr = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, src_fd, 0);
+    close(src_fd);
+    if (file_addr == MAP_FAILED) {
+        sendError(fd, 500, "Internal Server Error");
+        LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 500 -");
+        return;
+    }
+
+	// 完整报文,拼接
+	std::string response;
+    response.reserve(response_head.size() + content_length);
+    response += response_head;
+
+	// 从 start 位置开始，取 content_length 字节
+    response.append(static_cast<const char*>(file_addr) + start, content_length);
+    munmap(file_addr, file_size);
+
+    enqueueResponse(fd, response);
+
+	if (is_range) {
+
+        LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 206 " + std::to_string(content_length) + " (bytes=" + std::to_string(start) + "-" + std::to_string(end) + ")");
+    
+	} 
+	else {
+
+        LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 200 " + std::to_string(content_length));
+    
 	}
 	
 }			
@@ -376,6 +441,35 @@ bool HttpConnection::tryParseRequest(std::string& method, std::string& url, std:
         content_length = std::stoi(len_str);
 	}
 
+	// 从报文头提取range头部
+	size_t range_pos = header.find("Range:");
+
+	if(range_pos != std::string::npos){
+
+		size_t range_end = header.find("\r\n", range_pos);
+		// 跳过range这个6个字符
+		range_header = header.substr(range_pos+6, range_end - range_pos - 6);
+
+		// 去除空白
+		size_t first = range_header.find_first_not_of(" \t");
+		size_t last = range_header.find_last_not_of(" \t");
+
+		if(first != std::string::npos){
+
+			range_header = range_header.substr(first, last - first + 1);
+
+		}
+		else{
+
+			range_header.clear();
+
+		}
+	}
+	else{
+
+		range_header.clear();
+	}
+
 	// 从缓冲区移除已经处理的请求
 	read_buffer.erase(0, header_end+4);
 	return true;
@@ -442,13 +536,15 @@ void HttpConnection::handleGET(const std::string& url){
 
 	// 获取客户端ip
 	std::string ip = client_ip;
+	// 获取range_header
+	std::string range = range_header;
 
 	if(g_pool){
 		
 		//std::cout << "-----线程工作-----" << std::endl;
 		
 		// 将文件读取、mmap、构造响应交给工作线程
-		g_pool->submit([fd = this->fd, url, ip](){
+		g_pool->submit([fd = this->fd, url, ip, range](){
 
 			std::string file_path;
             if (!getFilePath(url, file_path)) {
@@ -476,7 +572,7 @@ void HttpConnection::handleGET(const std::string& url){
 				if(stat(index_path.c_str(), &index_stat) == 0 && S_ISREG(index_stat.st_mode)){
 
 					//有index,在工作线程中执行
-					generateGetResponse(fd, url, ip, true);
+					generateGetResponse(fd, url, ip, range, true);
 
 				}
 				else{
@@ -510,7 +606,7 @@ void HttpConnection::handleGET(const std::string& url){
 			}
 
 			//在工作线程中执行
-			generateGetResponse(fd, url, ip, true);
+			generateGetResponse(fd, url, ip, range, true);
 			
 		});
 
@@ -574,11 +670,12 @@ void HttpConnection::handlePOST(const std::string& url, const std::string& body)
 void HttpConnection::handleHEAD(const std::string& url){
 
 	std::string ip = client_ip;
+	std::string range = range_header;
 
 	if(g_pool){
 
-		g_pool->submit([fd = this->fd, url, ip](){
-			generateGetResponse(fd, url, ip, false);
+		g_pool->submit([fd = this->fd, url, ip, range](){
+			generateGetResponse(fd, url, ip, range, false);
 		});
 	}
 	else{
@@ -613,6 +710,7 @@ void HttpConnection::handleFavicon(){
 
 	std::string file_path = WEB_ROOT + "/favicon.ico";
 	std::string ip = client_ip;
+	std::string range = range_header;
 
 	struct stat file_stat;
 	stat(file_path.c_str(), &file_stat);
@@ -624,9 +722,9 @@ void HttpConnection::handleFavicon(){
 		// 文件存在，异步读取并返回
 		if(g_pool){
 
-			g_pool->submit([fd = this->fd, url = std::string("/favicon.ico"), ip](){
+			g_pool->submit([fd = this->fd, url = std::string("/favicon.ico"), ip, range](){
 
-				generateGetResponse(fd, url, ip, true);
+				generateGetResponse(fd, url, ip, range, true);
 
 			});
 		}
