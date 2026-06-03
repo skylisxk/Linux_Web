@@ -136,21 +136,20 @@ void sendResponseHead(int fd, int code, const std::string& content_type, off_t c
 }
 
 // 在线程池工作线程中执行：读取文件内容、构造完整响应、放入发送队列
-void generateGetResponse(int fd, const std::string& url, bool send_body){
+void generateGetResponse(int fd, const std::string& url, const std::string& client_ip, bool send_body){
 
 	std::string file_path;
 	// 检查文件路径
     if (!getFilePath(url, file_path)) {
         sendError(fd, 403, "Forbidden");
-        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 403");
-        return;
+		LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 403 -");        return;
     }
 
     struct stat file_stat;
 	// 检查文件是否存在
     if (stat(file_path.c_str(), &file_stat) < 0 || !S_ISREG(file_stat.st_mode)) {
         sendError(fd, 404, "Not Found");
-        LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 404");
+        LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 404 -");
         return;
     }
 
@@ -169,7 +168,7 @@ void generateGetResponse(int fd, const std::string& url, bool send_body){
 		int src_fd = open(file_path.c_str(), O_RDONLY);
 		if (src_fd < 0) {
 			sendError(fd, 500, "Internal Server Error");
-			LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
+            LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 500 -");
 			return;
 		}
 
@@ -178,7 +177,7 @@ void generateGetResponse(int fd, const std::string& url, bool send_body){
 		close(src_fd);   // 映射完成后即可关闭文件描述符
 		if (file_addr == MAP_FAILED) {
 			sendError(fd, 500, "Internal Server Error");
-			LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 500");
+            LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 500 -");
 			return;
 		}
 
@@ -192,16 +191,18 @@ void generateGetResponse(int fd, const std::string& url, bool send_body){
 
 		// 放入发送队列，由主线程统一发送
 		enqueueResponse(fd, response);
+
+		LOG(client_ip + " " + std::to_string(fd) + " \"GET " + url + "\" 200 " + std::to_string(file_stat.st_size));
+
 	}
 	else{
 
 		// 只发送head
 		enqueueResponse(fd, response_head);
-	}
 
-	LOG("fd=" + std::to_string(fd) + " " + url + " -> 200 " +
-        std::to_string(file_stat.st_size) + "字节 " + 
-		(send_body ? "(GET)" : "(HEAD)"));
+		LOG(client_ip + " " + std::to_string(fd) + " \"HEAD " + url + "\" 200 " + std::to_string(file_stat.st_size));
+
+	}
 	
 }			
 
@@ -275,6 +276,8 @@ std::string generateDirectoryListing(const std::string& dir_path, const std::str
 	return html;
 }
 
+
+
 /* ----------------------HTTPCONNECTION ------------------------ */
 HttpConnection::HttpConnection(int fd){
 	this->fd = fd;
@@ -328,7 +331,6 @@ bool HttpConnection::handleRead(){
             break;   
         }
 
-		LOG("请求 fd=" + std::to_string(fd) + " " + url);
         //std::cout << "处理请求: " << method << " " << url << std::endl;
 
         processRequest(method, url, version, content_length);
@@ -350,6 +352,7 @@ bool HttpConnection::tryParseRequest(std::string& method, std::string& url, std:
 	if (!parseRequestLine(header, method, url, version)) {
         sendError(fd, 400, "Bad Request");
         read_buffer.erase(0, header_end + 4);   // 只删除这个请求
+		LOG(client_ip + " " + std::to_string(fd) + " \"" + method + " " + url + "\" 400 -");
         return false;
     }
 
@@ -394,8 +397,8 @@ void HttpConnection::processRequest(const std::string& method, const std::string
 
 		std::string body;
 		if (!tryParseBody(content_length, body)) {
-            sendError(fd, 400, "Bad Request (body不完整)");
-            LOG("POST fd=" + std::to_string(fd) + " " + url + " -> 400");
+			sendError(fd, 400, "Bad Request (body不完整)");
+			LOG(client_ip + " " + std::to_string(fd) + " \"POST " + url + "\" 400 -");
             return;
         }
 
@@ -410,7 +413,7 @@ void HttpConnection::processRequest(const std::string& method, const std::string
 	else{
 
 		sendError(fd, 405, "Method Not Allowed");
-        LOG("请求 fd=" + std::to_string(fd) + " " + url + " -> 405");
+		LOG(client_ip + " " + std::to_string(fd) + " \"" + method + " " + url + "\" 405 -");
 
 	}
 }
@@ -437,12 +440,15 @@ bool HttpConnection::tryParseBody(int content_length, std::string& body){
 
 void HttpConnection::handleGET(const std::string& url){
 
+	// 获取客户端ip
+	std::string ip = client_ip;
+
 	if(g_pool){
 		
 		//std::cout << "-----线程工作-----" << std::endl;
-
+		
 		// 将文件读取、mmap、构造响应交给工作线程
-		g_pool->submit([fd = this->fd, url](){
+		g_pool->submit([fd = this->fd, url, ip](){
 
 			std::string file_path;
             if (!getFilePath(url, file_path)) {
@@ -470,7 +476,7 @@ void HttpConnection::handleGET(const std::string& url){
 				if(stat(index_path.c_str(), &index_stat) == 0 && S_ISREG(index_stat.st_mode)){
 
 					//有index,在工作线程中执行
-					generateGetResponse(fd, url, true);
+					generateGetResponse(fd, url, ip, true);
 
 				}
 				else{
@@ -491,7 +497,7 @@ void HttpConnection::handleGET(const std::string& url){
 
 					enqueueResponse(fd, response);
 
-					LOG("GET fd=" + std::to_string(fd) + " " + url + " -> 200 (目录列表)");
+					LOG(ip + " " + std::to_string(fd) + " \"GET " + url + "\" 200 " + std::to_string(listing.size()) + " (目录列表)");
 					
 				}
 
@@ -504,7 +510,7 @@ void HttpConnection::handleGET(const std::string& url){
 			}
 
 			//在工作线程中执行
-			generateGetResponse(fd, url, true);
+			generateGetResponse(fd, url, ip, true);
 			
 		});
 
@@ -560,17 +566,19 @@ void HttpConnection::handlePOST(const std::string& url, const std::string& body)
         close_after_write = true;   // 发送失败，标记连接待关闭
     }
 
-    LOG("POST fd=" + std::to_string(fd) + " " + url + " -> 200 " +
-        std::to_string(body.size()) + "字节");
+	LOG(client_ip + " " + std::to_string(fd) + " \"POST " + url + "\" 200 " + std::to_string(response_body.size()));
+
 
 }
 
 void HttpConnection::handleHEAD(const std::string& url){
 
+	std::string ip = client_ip;
+
 	if(g_pool){
 
-		g_pool->submit([fd = this->fd, url](){
-			generateGetResponse(fd, url, false);
+		g_pool->submit([fd = this->fd, url, ip](){
+			generateGetResponse(fd, url, ip, false);
 		});
 	}
 	else{
@@ -604,17 +612,21 @@ void HttpConnection::handleHEAD(const std::string& url){
 void HttpConnection::handleFavicon(){
 
 	std::string file_path = WEB_ROOT + "/favicon.ico";
+	std::string ip = client_ip;
 
 	struct stat file_stat;
 	stat(file_path.c_str(), &file_stat);
 	// 检查 favicon.ico 是否存在且为普通文件
-    if (stat(file_path.c_str(), &file_stat) == 0 && S_ISREG(file_stat.st_mode)) {
-        // 文件存在，异步读取并返回
+	bool has_icon = stat(file_path.c_str(), &file_stat) == 0 && S_ISREG(file_stat.st_mode);
+    
+	if (has_icon) {
+        
+		// 文件存在，异步读取并返回
 		if(g_pool){
 
-			g_pool->submit([fd = this->fd, url = std::string("/favicon.ico")](){
+			g_pool->submit([fd = this->fd, url = std::string("/favicon.ico"), ip](){
 
-				generateGetResponse(fd, url, true);
+				generateGetResponse(fd, url, ip, true);
 
 			});
 		}
@@ -652,7 +664,6 @@ void HttpConnection::handleFavicon(){
     	}
     }
 
-	LOG("Favicon fd=" + std::to_string(fd) + " -> " +
-        (file_stat.st_size > 0 ? "200" : "204"));
+	LOG(client_ip + " " + std::to_string(fd) + " \"GET /favicon.ico\" " + std::to_string(has_icon ? 200 : 204) + " -");
 
 }

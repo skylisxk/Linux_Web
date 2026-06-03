@@ -32,7 +32,7 @@ void sendResponseHead(int fd, int code, const std::string& content_type, off_t c
 bool sendFile(int fd, const std::string& file_path, off_t file_size);
 
 // 在线程池工作线程中执行：读取文件内容、构造完整响应、放入发送队列
-void generateGetResponse(int fd, const std::string& url, bool send_body);
+void generateGetResponse(int fd, const std::string& url, const std::string& client_ip, bool send_body);
 
 // 生成目录列表的 HTML 页面
 std::string generateDirectoryListing(const std::string& dir_path, const std::string& url);
@@ -54,12 +54,17 @@ public:
     // 刷新该连接的定时器（收到新数据时调用）
     void refreshTimer();
 
+    // 设置客户端 IP（accept 后由 main 调用）
+    void setClientIP(const std::string& ip) { client_ip = ip; }
+
 private:
 
     int fd;
     std::string read_buffer;
     // Keep-Alive 状态标记：发送失败后置为 true，下次 handleRead 返回 false 关闭连接
     bool close_after_write = false;
+    // 客户端 IP 地址（用于访问日志）
+    std::string client_ip;
 
     // 尝试从 read_buffer 中解析出一个完整的 HTTP 请求
     bool tryParseRequest(std::string& method,

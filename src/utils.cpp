@@ -3,6 +3,8 @@
 #include <fcntl.h>       // fcntl()
 #include <string>        // std::string, std::to_string
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
 
 std::string WEB_ROOT = "./resources";
 
@@ -14,9 +16,38 @@ void setNonBlocking(int fd) {
 
 // 发送 HTTP 错误响应
 void sendError(int fd, int code, const std::string& message) {
-    std::string body = "<html><body><h1>" + std::to_string(code)
-        + " " + message + "</h1></body></html>";
+    
+    std::string custom_path = WEB_ROOT + "/" + std::to_string(code) + ".html";
 
+    struct stat file_stat;
+    // 检查自定义错误页面是否存在且为普通文件
+    if (stat(custom_path.c_str(), &file_stat) == 0 && S_ISREG(file_stat.st_mode)){
+
+        int src_fd = open(custom_path.c_str(), O_RDONLY);
+
+        if (src_fd >= 0) {
+
+            void* addr = mmap(nullptr, file_stat.st_size, PROT_READ, MAP_PRIVATE, src_fd, 0);
+            close(src_fd);
+            if (addr != MAP_FAILED) {
+                // 构造响应头
+                std::string head = 
+                    "HTTP/1.1 " + std::to_string(code) + " " + message + "\r\n"
+                    "Content-Type: text/html\r\n"
+                    "Content-Length: " + std::to_string(file_stat.st_size) + "\r\n"
+                    "Connection: keep-alive\r\n"
+                    "\r\n";
+
+                sendAll(fd, head.c_str(), head.size());
+                sendAll(fd, static_cast<const char*>(addr), file_stat.st_size);
+                munmap(addr, file_stat.st_size);
+
+                return;
+            }
+        }
+    }
+
+    std::string body = "<html><body><h1>" + std::to_string(code) + " " + message + "</h1></body></html>";
     std::string response =
         "HTTP/1.1 " + std::to_string(code) + " " + message + "\r\n"
         "Content-Type: text/html\r\n"

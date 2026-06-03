@@ -13,6 +13,7 @@
 #include <netinet/in.h>  // sockaddr_in, htons(), INADDR_ANY
 #include <sys/epoll.h>   // epoll
 #include <csignal>
+#include <arpa/inet.h>
 
 // 全局线程池指针，供 http.cpp 使用
 ThreadPool* g_pool = nullptr;
@@ -160,7 +161,9 @@ int main(){
 
 			if(listen_fd == fd){
 
-				int client_fd = accept(listen_fd, nullptr, nullptr);
+				sockaddr_in client_addr{};
+				socklen_t client_len = sizeof(client_addr);
+				int client_fd = accept(listen_fd, (sockaddr*)&client_addr, &client_len);
 
 				if(client_fd == -1){
 
@@ -175,14 +178,20 @@ int main(){
 				
 				setNonBlocking(client_fd);
 
+				// 获取客户端的ip地址,16位
+				char client_ip[INET_ADDRSTRLEN];
+				inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, sizeof(client_ip));
+
 				ev.events = EPOLLIN;
 				ev.data.fd = client_fd;
 				epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &ev);
 
-				// 创建connection对象,第二个client_fd作为为参数传给httpConnection
-				connections.emplace(client_fd, client_fd);
+				// 创建connection对象,设置ip地址
+				// it绑定这一对fd和HttpConnection
+				auto [it, _] = connections.emplace(client_fd, client_fd);
+				it->second.setClientIP(client_ip);
 
-				LOG("新链接fd=" + std::to_string(client_fd));
+				LOG("新连接 fd=" + std::to_string(client_fd) + " IP=" + client_ip);
                 //std::cout << "新连接: fd=" << client_fd << "\n";
 
 			}
