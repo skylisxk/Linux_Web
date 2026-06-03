@@ -58,6 +58,8 @@ private:
 
     int fd;
     std::string read_buffer;
+    // Keep-Alive 状态标记：发送失败后置为 true，下次 handleRead 返回 false 关闭连接
+    bool close_after_write = false;
 
     // 尝试从 read_buffer 中解析出一个完整的 HTTP 请求
     bool tryParseRequest(std::string& method,
@@ -83,6 +85,6 @@ private:
     // 处理head请求
     void handleHEAD(const std::string& url);    
 
-    // 生成目录列表
-    void handleDirectory(const std::string& dir_path, const std::string& url);
+    // 处理 /favicon.ico 请求，若无图标则返回 204 No Content
+    void handleFavicon();
 };

@@ -293,6 +293,11 @@ void HttpConnection::refreshTimer(){
 
 bool HttpConnection::handleRead(){
 
+	// 如果上一次响应发送失败，直接关闭连接
+    if (close_after_write) {
+        return false;
+    }
+
 	// 将数据读到buf
 	char buf[4096];
 	ssize_t n = recv(fd, buf, sizeof(buf)-1, 0);
@@ -344,7 +349,7 @@ bool HttpConnection::tryParseRequest(std::string& method, std::string& url, std:
 	std::string header = read_buffer.substr(0, header_end+4);
 	if (!parseRequestLine(header, method, url, version)) {
         sendError(fd, 400, "Bad Request");
-        read_buffer.clear();
+        read_buffer.erase(0, header_end + 4);   // 只删除这个请求
         return false;
     }
 
@@ -374,6 +379,11 @@ bool HttpConnection::tryParseRequest(std::string& method, std::string& url, std:
 }
 
 void HttpConnection::processRequest(const std::string& method, const std::string& url, const std::string& version, int content_length){
+
+	if (url == "/favicon.ico") {
+        handleFavicon();
+        return;
+    }
 
 	if(method == "GET"){
 
@@ -545,7 +555,11 @@ void HttpConnection::handlePOST(const std::string& url, const std::string& body)
                            "\r\n" + response_body;
 
     // 主线程直接发送，不经过队列（POST 无耗时操作）
-    sendAll(fd, response.c_str(), response.size());
+    if (!sendAll(fd, response.c_str(), response.size())) {
+
+        close_after_write = true;   // 发送失败，标记连接待关闭
+    }
+
     LOG("POST fd=" + std::to_string(fd) + " " + url + " -> 200 " +
         std::to_string(body.size()) + "字节");
 
@@ -583,5 +597,62 @@ void HttpConnection::handleHEAD(const std::string& url){
         enqueueResponse(fd, head);
     }
 	
+
+}
+
+// 存在 resources/favicon.ico 则返回文件内容,不存在则返回 204 No Content，告诉浏览器没有图标
+void HttpConnection::handleFavicon(){
+
+	std::string file_path = WEB_ROOT + "/favicon.ico";
+
+	struct stat file_stat;
+	stat(file_path.c_str(), &file_stat);
+	// 检查 favicon.ico 是否存在且为普通文件
+    if (stat(file_path.c_str(), &file_stat) == 0 && S_ISREG(file_stat.st_mode)) {
+        // 文件存在，异步读取并返回
+		if(g_pool){
+
+			g_pool->submit([fd = this->fd, url = std::string("/favicon.ico")](){
+
+				generateGetResponse(fd, url, true);
+
+			});
+		}
+		else{
+
+			sendResponseHead(fd, 200, "image/x-icon", file_stat.st_size);
+			
+			int src_fd = open(file_path.c_str(), O_RDONLY);
+            if (src_fd >= 0) {
+
+                void* addr = mmap(nullptr, file_stat.st_size, PROT_READ, MAP_PRIVATE, src_fd, 0);
+                
+				close(src_fd);
+                if (addr != MAP_FAILED) {
+                    
+					if(!sendAll(fd, static_cast<const char*>(addr), file_stat.st_size)){
+
+						close_after_write = true;
+					}
+                    
+					munmap(addr, file_stat.st_size);
+                }
+            }
+		}
+	}
+	else {
+        // 文件不存在，返回 204
+        std::string response = "HTTP/1.1 204 No Content\r\n"
+                               "Connection: keep-alive\r\n"
+                               "\r\n";
+
+        if (!sendAll(fd, response.c_str(), response.size())) {
+
+        	close_after_write = true;
+    	}
+    }
+
+	LOG("Favicon fd=" + std::to_string(fd) + " -> " +
+        (file_stat.st_size > 0 ? "200" : "204"));
 
 }

@@ -21,7 +21,7 @@ void sendError(int fd, int code, const std::string& message) {
         "HTTP/1.1 " + std::to_string(code) + " " + message + "\r\n"
         "Content-Type: text/html\r\n"
         "Content-Length: " + std::to_string(body.size()) + "\r\n"
-        "Connection: close\r\n"
+        "Connection: keep-alive\r\n"
         "\r\n" + body;
 
     sendAll(fd, response.c_str(), response.size());
