@@ -252,7 +252,7 @@ void generateGetResponse(int fd, const std::string& url, const std::string& clie
     response.reserve(response_head.size() + content_length);
     response += response_head;
 
-	// 从 start 位置开始，取 content_length 字节
+	// 从 start 位置开始，取 content_length 字节, 跳过前面的内容从而续传
     response.append(static_cast<const char*>(file_addr) + start, content_length);
     munmap(file_addr, file_size);
 
