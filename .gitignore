@@ -13,3 +13,5 @@ server
 
 # CMake
 build/
+client/build/
+client/client
