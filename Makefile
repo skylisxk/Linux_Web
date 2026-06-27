@@ -17,4 +17,26 @@ clean:
 	rm -f $(TARGET)
 	rm -rf obj
 
-.PHONY: clean
+# ---------- 单元测试 ----------
+.PHONY: test
+test:
+	@echo "=== 使用 CMake 构建并运行单元测试 ==="
+	@mkdir -p build
+	cd build && cmake .. && make && ./test_server
+
+# ---------- Docker 命令 ----------
+.PHONY: docker-build docker-up docker-down docker-logs
+
+docker-build:
+	docker build -t tiny-web-server .
+
+docker-up:
+	docker compose up -d
+
+docker-down:
+	docker compose down
+
+docker-logs:
+	docker compose logs -f
+
+.PHONY: clean test docker-build docker-up docker-down docker-logs

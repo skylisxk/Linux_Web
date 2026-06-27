@@ -17,3 +17,21 @@ add_executable(server ${SOURCES})
 
 # 链接 pthread 库
 target_link_libraries(server PRIVATE pthread)
+
+# ===== Unit Tests（仅在 test/ 目录存在时构建）=====
+if(EXISTS "${CMAKE_SOURCE_DIR}/test")
+  file(GLOB TEST_SOURCES test/*.cpp)
+  list(LENGTH TEST_SOURCES TEST_COUNT)
+  if(TEST_COUNT GREATER 0)
+    enable_testing()
+
+    # 收集服务器源文件（排除 main.cpp，因为它有自己的 main 函数）
+    file(GLOB TEST_SRCS src/*.cpp)
+    list(REMOVE_ITEM TEST_SRCS "${CMAKE_SOURCE_DIR}/src/main.cpp")
+
+    # 构建测试可执行文件
+    add_executable(test_server ${TEST_SOURCES} ${TEST_SRCS})
+    target_include_directories(test_server PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/test)
+    target_link_libraries(test_server PRIVATE pthread)
+  endif()
+endif()

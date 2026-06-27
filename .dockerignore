@@ -1,0 +1,41 @@
+# ============================================================
+# .dockerignore — 排除不需要发送到 Docker 构建上下文的文件
+# 减小构建上下文体积，避免意外将构建产物或敏感文件打包进镜像
+# ============================================================
+
+# 构建产物
+obj/
+build/
+*.o
+server
+client/build/
+client/client
+
+# 日志文件
+*.log
+
+# Git 仓库（含 .git 目录和 .gitignore）
+.git/
+.gitignore
+
+# IDE 和编辑器文件
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# CMake 缓存和临时文件
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile.cmake
+
+# 临时文件
+*.tmp
+*.temp
+.DS_Store
+Thumbs.db
+
+# 测试文件（运行时不需）
+test/

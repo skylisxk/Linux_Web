@@ -1,0 +1,106 @@
+1. 基础 HTTP 测试
+
+# GET - 首页
+curl -v http://localhost:8080/
+
+# GET - 静态文件
+curl -v http://localhost:8080/test.txt
+
+# HEAD - 只获取响应头
+curl -I http://localhost:8080/index.html
+
+# POST - 提交数据，服务器回显 JSON
+curl -X POST -d "name=tomy&msg=hello" http://localhost:8080/api
+curl -X POST -d '{"key":"value"}' -H "Content-Type: application/json" http://localhost:8080/
+
+# 404 - 请求不存在的文件
+curl -v http://localhost:8080/nonexistent.html
+
+# 403 - 路径遍历攻击测试
+curl -v http://localhost:8080/../etc/passwd
+
+# 目录浏览
+curl http://localhost:8080/testdir/
+2. 断点续传 (Range)
+
+# 创建测试大文件
+dd if=/dev/urandom of=/home/tomy/Project/linux_web/resources/bigfile.bin bs=1M count=10
+
+# 请求前 100 字节
+curl -H "Range: bytes=0-99" -v http://localhost:8080/bigfile.bin
+
+# 请求从 1024 字节开始的后 512 字节
+curl -H "Range: bytes=1024-1535" -v http://localhost:8080/bigfile.bin
+
+# 请求最后 100 字节
+curl -H "Range: bytes=-100" -v http://localhost:8080/bigfile.bin
+
+# 无效范围 → 416
+curl -H "Range: bytes=99999999-" -v http://localhost:8080/bigfile.bin
+3. WebSocket 测试
+
+# 方式一：浏览器 F12 控制台
+# 打开 http://localhost:8080/，在控制台执行：
+const ws = new WebSocket('ws://localhost:8080/');
+ws.onopen  = ()  => console.log('✅ 连接成功');
+ws.onmessage = (e) => console.log('📩 收到回显:', e.data);
+ws.onclose = (e) => console.log('🔌 连接关闭', e.code);
+ws.onerror = (e) => console.log('❌ 错误');
+ws.send('Hello WebSocket!');          # echo 回显
+ws.send('Ping测试');
+ws.close();
+
+# 方式二：用 websocat 命令行（需安装: sudo apt install websocat）
+echo "hello" | websocat ws://localhost:8080/
+4. 并发与性能测试
+
+# 安装 Apache Bench
+sudo apt install -y apache2-utils
+
+# 100 并发，1000 请求
+ab -n 1000 -c 100 http://localhost:8080/index.html
+
+# 带 Keep-Alive
+ab -n 5000 -c 200 -k http://localhost:8080/index.html
+
+# 测试大文件吞吐
+ab -n 100 -c 10 http://localhost:8080/bigfile.bin
+
+# WebSocket 并发（安装 artillery 或使用 wrk）
+wrk -t4 -c100 -d30s http://localhost:8080/index.html
+5. 单元测试
+
+# CMake 构建 + 运行
+cd /home/tomy/Project/linux_web/build && ./test_server
+
+# 或使用 Make
+cd /home/tomy/Project/linux_web && make test
+
+# 查看测试详情（带颜色输出）
+./build/test_server 2>&1 | less -R
+6. 日志与调试
+
+# 查看服务器日志
+tail -f /home/tomy/Project/linux_web/server.log
+
+# 查看配置文件实际加载的值
+cat /home/tomy/Project/linux_web/config.ini
+
+# 修改配置后重启测试
+# 改 port=9090，然后：
+# ./build/server  → 访问 http://localhost:9090/
+7. Docker 测试
+
+cd /home/tomy/Project/linux_web
+
+# 查看容器日志
+docker compose logs -f
+
+# 进入容器内部
+docker exec -it tiny-web-server /bin/bash
+
+# 压力测试容器
+curl http://localhost:8080/index.html
+
+# 停止容器
+docker compose down
