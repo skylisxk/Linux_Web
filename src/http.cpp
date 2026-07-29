@@ -33,6 +33,7 @@
 
 #include "http.h"
 #include "utils.h"
+#include "ssl.h"         // SSL 支持：SSLConnection, register_SSL_fd / unregister_SSL_fd
 #include <sys/stat.h>    // stat()
 #include <sys/mman.h>    // mmap(), munmap()
 #include <fcntl.h>       // open()
@@ -41,6 +42,8 @@
 #include <sstream>       // std::istringstream
 #include <iostream>
 #include <sys/socket.h>
+#include <sys/epoll.h>   // EPOLLIN, EPOLLOUT（SSL 握手期间动态调整 epoll 事件）
+#include <cerrno>        // errno, EAGAIN
 #include "timer.h"
 #include "async_response.h"
 #include "threadpool.h"
@@ -502,23 +505,33 @@ std::string generateDirectoryListing(const std::string& dir_path, const std::str
 
 /**
  * @brief 构造 HTTP 连接处理器
- * @param fd 客户端文件描述符（由 TcpServer accept 后传入，已设为非阻塞）
+ * @param fd     客户端文件描述符（由 TcpServer accept 后传入，已设为非阻塞）
+ * @param is_ssl 是否为 HTTPS 连接（默认 false，由 TcpServer::start() 在 accept 时确定）
  *
- * 构造函数仅记录 fd，客户端 IP 后续由 setClientIP() 设置。
+ * 构造函数仅记录 fd 和连接类型。对于 HTTPS 连接，
+ * SSL 状态机由 TcpServer 在构造后通过 initSsl() 注入。
+ * 客户端 IP 后续由 setClientIP() 设置。
  */
-HttpConnection::HttpConnection(int fd){
+HttpConnection::HttpConnection(int fd, bool is_ssl) {
 	this->fd = fd;
+	this->is_ssl_conn = is_ssl;
 }
 
 /**
- * @brief 析构函数：自动关闭客户端连接
+ * @brief 析构函数：自动关闭客户端连接并清理 SSL 状态
  *
- * fd >= 0 表示有效连接，调用 close(fd) 关闭。
- * close 会自动将该 fd 从 epoll 中移除。
+ * 清理顺序：
+ *   1. unregister_SSL_fd(fd) — 从全局 SSL fd 映射中移除
+ *      （对非 SSL 连接，erase 不存在键时无副作用）
+ *   2. ssl 的 unique_ptr 析构 -> SSLConnection 析构
+ *      -> SSL_shutdown() + SSL_free()（TLS 安全关闭）
+ *   3. close(fd) — 关闭 socket fd，自动从 epoll 中移除
  */
 HttpConnection::~HttpConnection(){
 
 	if(fd >= 0){
+		// 从全局 SSL 映射中移除（对非 SSL 连接无副作用）
+		unregister_SSL_fd(fd);
 		close(fd);
 	}
 }
@@ -532,33 +545,140 @@ void HttpConnection::refreshTimer(){
     addTimer(fd);
 }
 
+// ==================== SSL/TLS 支持方法 ====================
+
+/**
+ * @brief 初始化 SSL 连接状态（由 TcpServer 在 accept HTTPS 连接后调用）
+ * @param ssl 由 SSLContext::createConnection() 创建的 SSL* 对象
+ *
+ * 创建 SSLConnection 对象并接管 SSL* 的所有权。
+ * SSL 握手是懒启动的：第一次 handleRead() 或 handleWrite()
+ * 会调用 handleSslHandshake()，此时 SSL_accept() 才开始执行。
+ */
+void HttpConnection::initSsl(SSL* ssl) {
+    this->ssl = std::make_unique<SSLConnection>(ssl);
+}
+
+/**
+ * @brief 设置 epoll 事件修改回调
+ * @param cb 回调函数，参数为 (fd, events)
+ *
+ * 由 TcpServer::start() 在 accept 新连接后注入。
+ * 用于 SSL 握手期间动态调整 epoll 事件掩码。
+ */
+void HttpConnection::setModifyEpollCallback(EpollModifyCb cb) {
+    modify_epoll_cb_ = std::move(cb);
+}
+
+/**
+ * @brief 执行 SSL 握手（由 handleRead/handleWrite 调用）
+ * @return true 连接存活，false 握手失败需关闭
+ *
+ * 握手结果处理：
+ *   - COMPLETE：移除 EPOLLOUT，刷新定时器，返回 true
+ *   - WANT_READ：保持 EPOLLIN 等待客户端数据
+ *   - WANT_WRITE：添加 EPOLLOUT 等待 socket 可写
+ *   - ERROR：返回 false 关闭连接
+ */
+bool HttpConnection::handleSslHandshake() {
+    if (!ssl) return true;
+
+    SSLHandshakeResult result = ssl->doHandshake();
+
+    switch (result) {
+        case SSLHandshakeResult::COMPLETE:
+            if (modify_epoll_cb_) {
+                modify_epoll_cb_(fd, EPOLLIN);  // 移除 EPOLLOUT
+            }
+            refreshTimer();
+            return true;
+
+        case SSLHandshakeResult::WANT_READ:
+            return true;  // 等待下次 EPOLLIN
+
+        case SSLHandshakeResult::WANT_WRITE:
+            if (modify_epoll_cb_) {
+                modify_epoll_cb_(fd, EPOLLIN | EPOLLOUT);  // 添加 EPOLLOUT
+            }
+            return true;
+
+        case SSLHandshakeResult::ERROR:
+            return false;
+    }
+
+    return false;
+}
+
+/**
+ * @brief 处理客户端可写事件（EPOLLOUT）
+ * @return true 连接存活，false 需要关闭
+ *
+ * SSL 握手未完成时：利用 EPOLLOUT 就绪继续发送握手数据。
+ * 握手已完成或非 SSL 连接：返回 true（无需特殊处理）。
+ */
+bool HttpConnection::handleWrite() {
+    if (ssl && !ssl->isHandshakeComplete()) {
+        return handleSslHandshake();
+    }
+    return true;
+}
+
 /**
  * @brief 处理客户端可读事件（TcpServer 事件循环的主入口）
  * @return true 连接存活，false 需要关闭
  *
- * 流程：
- *   1. 检查 close_after_write：上次响应发送失败则直接关闭
- *   2. recv() 读取数据：n<=0 -> 客户端关闭，返回 false
- *   3. 如果已升级为 WebSocket：交给 handleWsFrame 按帧格式处理
- *   4. 否则追加到 read_buffer，检查大小限制
- *   5. 刷新定时器
- *   6. 循环 tryParseRequest + processRequest 解析和分发请求
- *   7. 返回 true（连接存活）
+ * 分发逻辑（按优先级）：
+ *   1. close_after_write 检查
+ *   2. SSL 握手未完成 -> handleSslHandshake()
+ *   3. SSL 加密读取 -> ssl->read() 或 recv() 明文读取
+ *   4. 读取结果判定（EAGAIN 处理 / 连接关闭）
+ *   5. WebSocket vs HTTP 数据分发
+ *   6. HTTP 解析循环
  */
 bool HttpConnection::handleRead(){
 
 	// 如果上一次响应发送失败，直接关闭连接
     if (close_after_write) {
         return false;
-    }
+    }	
 
-	// 从 socket 读取数据到临时缓冲区（sizeof(buf)-1 预留终止符空间）
+	// ==================== SSL 握手路径 ====================
+	/**
+	 * 如果连接使用了 SSL 但握手尚未完成，本次 EPOLLIN 事件意味着
+	 * 客户端发送了握手数据（如 ClientHello、ClientKeyExchange 等）。
+	 * 调用 handleSslHandshake() 推进握手流程。
+	 */
+	if (ssl && !ssl->isHandshakeComplete()) {
+	    return handleSslHandshake();
+	}
+
+	// ==================== 读取数据（SSL 解密或明文 recv） ====================
 	char buf[4096];
-	ssize_t n = recv(fd, buf, sizeof(buf)-1, 0);
+	ssize_t n;
+
+	if (ssl) {
+	    /**
+	     * HTTPS：SSL_read 解密数据
+	     * 内部流程：读取 TLS 记录 -> 解密 -> 验证 HMAC -> 写入 buf
+	     * 返回值与 recv() 语义一致
+	     */
+	    n = ssl->read(buf, sizeof(buf) - 1);
+	} else {
+	    // HTTP：recv 读取明文
+	    n = recv(fd, buf, sizeof(buf) - 1, 0);
+	}
 
 	if (n <= 0) {
-        // n==0：客户端正常关闭（TCP FIN）；n<0：读取错误
-        return false;
+	    /**
+	     * n == 0：对端正常关闭（TCP FIN 或 TLS close_notify）
+	     * n < 0 && EAGAIN：SSL_read 在非阻塞 socket 上数据暂不可用
+	     *   -> 返回 true，等待下次 EPOLLIN 事件
+	     * n < 0 && 其他：真正的读取错误 -> 返回 false 关闭连接
+	     */
+	    if (ssl && n < 0 && errno == EAGAIN) {
+	        return true;
+	    }
+	    return false;
     }
 
 	/**

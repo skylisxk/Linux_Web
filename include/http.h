@@ -27,10 +27,18 @@
 #include <vector>
 #include <cstdint>
 #include <unordered_map>
+#include <memory>
+#include <functional>
 #include <sys/types.h>
 
 /** @brief 前置声明：线程池类，用于异步处理文件 I/O */
 class ThreadPool;
+
+/** @brief 前置声明：SSL 连接状态机（避免在 HTTP 头中暴露 OpenSSL 类型） */
+class SSLConnection;
+
+/** @brief 前置声明 OpenSSL 类型（仅用于 initSsl 参数类型） */
+using SSL = struct ssl_st;
 
 /** @brief 请求头最大大小限制（8KB），防止恶意超大请求头耗尽内存 */
 static constexpr size_t MAX_HEADER_SIZE = 8192;
@@ -183,21 +191,34 @@ public:
 
     /**
      * @brief 构造一个 HTTP 连接处理器
-     * @param fd 客户端连接的文件描述符（已设置为非阻塞）
+     * @param fd     客户端连接的文件描述符（已设置为非阻塞）
+     * @param is_ssl 是否为 HTTPS 连接（默认 false = 纯 HTTP）
+     *
+     * 对于 HTTPS 连接，构造后还需调用 initSsl() 创建 SSL 状态机。
      */
-    explicit HttpConnection(int fd);
+    explicit HttpConnection(int fd, bool is_ssl = false);
 
     /**
-     * @brief 析构函数自动关闭 fd
+     * @brief 析构函数自动关闭 fd 并清理 SSL 状态
+     *
+     * 清理顺序：unregister_SSL_fd(fd) -> SSL_shutdown + SSL_free -> close(fd)
      */
     ~HttpConnection();
 
     /**
-     * @brief 处理客户端可读事件
+     * @brief 处理客户端可读事件（EPOLLIN）
      * @return true 表示连接仍然存活（继续保持），false 表示需要关闭
      *
      * 此函数由 TcpServer 的事件循环在检测到 fd 可读时调用。
-     * 内部流程：
+     * 内部流程因连接类型而异：
+     *
+     * SSL 连接且握手未完成：
+     *   -> handleSslHandshake() 推进 TLS 握手
+     *
+     * SSL 连接且握手已完成：
+     *   -> ssl_->read() 读取解密数据，处理 EAGAIN
+     *
+     * 普通 HTTP 连接：
      *   1. 检查 close_after_write 标志（上次发送失败则直接关闭）
      *   2. recv() 读取数据追加到 read_buffer
      *   3. 检查缓冲区大小是否超过 MAX_HEADER_SIZE
@@ -205,6 +226,44 @@ public:
      *   5. 循环尝试解析和分发请求，直到无完整请求可解析
      */
     bool handleRead();
+
+    /**
+     * @brief 处理客户端可写事件（EPOLLOUT）
+     * @return true 表示连接仍然存活，false 表示需要关闭
+     *
+     * 主要用途：
+     *   1. SSL 握手期间：继续执行 doHandshake()（服务器需要向客户端
+     *      发送 ServerHello、Certificate 等握手数据，但因 socket 发送
+     *      缓冲区满而暂停，现在缓冲区已就绪）
+     *   2. 后续可扩展：处理大型响应的分批发关
+     */
+    bool handleWrite();
+
+    /**
+     * @brief 初始化 SSL 连接状态（由 TcpServer 在 accept HTTPS 连接后调用）
+     * @param ssl 由 SSLContext::createConnection() 创建的 SSL* 对象
+     *
+     * 创建 SSLConnection 对象并接管 SSL* 的所有权。
+     * 必须在第一次 handleRead() 之前调用。
+     */
+    void initSsl(SSL* ssl);
+
+    /**
+     * @brief 设置 epoll 事件修改回调（由 TcpServer 注入）
+     * @param cb 回调函数，参数为 (fd, events)
+     *
+     * HttpConnection 在 SSL 握手需要发送数据时，
+     * 通过此回调通知 TcpServer 修改 epoll 事件掩码。
+     *
+     * 使用场景：
+     *   - doHandshake 返回 WANT_WRITE -> 回调 (fd, EPOLLIN | EPOLLOUT)
+     *   - doHandshake 返回 COMPLETE -> 回调 (fd, EPOLLIN)，移除 EPOLLOUT
+     */
+    using EpollModifyCb = std::function<void(int, uint32_t)>;
+    void setModifyEpollCallback(EpollModifyCb cb);
+
+    /** @return 此连接是否使用 SSL 加密 */
+    bool isSsl() const { return ssl != nullptr; }
 
     /** @return 连接的文件描述符 */
     int getFd() const {return fd;};
@@ -234,6 +293,8 @@ private:
 
     /** @brief 客户端连接的文件描述符 */
     int fd;
+    /** @brief 是否为 HTTPS 连接（在构造函数中设置） */
+    bool is_ssl_conn = false;
     /** @brief 读缓冲区：累积从客户端接收的原始 HTTP 数据 */
     std::string read_buffer;
     /**
@@ -372,6 +433,45 @@ private:
      * 需要缓冲区配合循环解析直到数据不足。
      */
     std::vector<uint8_t> ws_frame_buffer;
+
+    // ==================== SSL/TLS 相关成员 ====================
+
+    /**
+     * @brief SSL 连接状态机（仅 HTTPS 连接非空）
+     *
+     * 使用 unique_ptr 管理 SSLConnection 的生命周期。
+     * 对于纯 HTTP 连接（is_ssl_conn == false），此指针为 nullptr。
+     *
+     * 生命周期：
+     *   - initSsl() 中创建（TcpServer accept 后调用）
+     *   - 析构函数中自动销毁（unique_ptr 自动调用 SSLConnection 析构）
+     */
+    std::unique_ptr<SSLConnection> ssl;
+
+    /**
+     * @brief epoll 事件修改回调（由 TcpServer 注入）
+     *
+     * SSL 握手期间，当 doHandshake() 返回 WANT_WRITE 时，
+     * HttpConnection 通过此回调通知 TcpServer 将 epoll 事件
+     * 从 EPOLLIN 改为 EPOLLIN | EPOLLOUT。
+     * 握手完成后，回调改回 EPOLLIN。
+     */
+    EpollModifyCb modify_epoll_cb_;
+
+    /**
+     * @brief 执行 SSL 握手续（由 handleRead/handleWrite 调用）
+     * @return true 连接存活（握手进行中或完成），false 握手失败需关闭
+     *
+     * 在非阻塞 socket 上循环调用 SSL_accept()，根据返回结果：
+     *   - COMPLETE：握手完成，通过回调移除 EPOLLOUT，后续 I/O 加密
+     *   - WANT_READ：数据不足，等待下次 EPOLLIN（保持当前 epoll 事件不变）
+     *   - WANT_WRITE：通过 modify_epoll_cb_ 添加 EPOLLOUT，等待下次 handleWrite
+     *   - ERROR：返回 false 通知关闭连接
+     *
+     * 此方法在 handleRead() 和 handleWrite() 中均有调用，
+     * 确保无论哪个方向的数据就绪，握手都能持续推进。
+     */
+    bool handleSslHandshake();
 
     /**
      * @brief 处理 WebSocket 升级握手

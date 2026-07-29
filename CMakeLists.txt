@@ -15,8 +15,13 @@ file(GLOB SOURCES src/*.cpp)
 # 生成可执行文件
 add_executable(server ${SOURCES})
 
-# 链接 pthread 库
-target_link_libraries(server PRIVATE pthread)
+# 链接 pthread 和 OpenSSL 库
+# 使用本地捆绑的 OpenSSL（头文件/库文件在 openssl/ 目录）
+# 如果系统安装了 libssl-dev，可改用 find_package(OpenSSL REQUIRED)
+set(OPENSSL_ROOT_DIR ${PROJECT_SOURCE_DIR}/openssl)
+target_include_directories(server PRIVATE ${OPENSSL_ROOT_DIR}/include)
+target_link_directories(server PRIVATE ${OPENSSL_ROOT_DIR}/lib)
+target_link_libraries(server PRIVATE pthread ssl crypto)
 
 # ===== Unit Tests（仅在 test/ 目录存在时构建）=====
 if(EXISTS "${CMAKE_SOURCE_DIR}/test")
@@ -32,6 +37,8 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/test")
     # 构建测试可执行文件
     add_executable(test_server ${TEST_SOURCES} ${TEST_SRCS})
     target_include_directories(test_server PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/test)
-    target_link_libraries(test_server PRIVATE pthread)
+    target_include_directories(test_server PRIVATE ${OPENSSL_ROOT_DIR}/include)
+    target_link_directories(test_server PRIVATE ${OPENSSL_ROOT_DIR}/lib)
+    target_link_libraries(test_server PRIVATE pthread ssl crypto)
   endif()
 endif()

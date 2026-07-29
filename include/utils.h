@@ -47,9 +47,32 @@ void setNonBlocking(int fd);
  *
  * 优先查找 WEB_ROOT/{code}.html 作为自定义错误页面；
  * 若文件存在，用 mmap 映射后发送；否则发送简单的内嵌 HTML 错误页面。
- * 注意：此函数在主线程中同步执行，会阻塞事件循环。
+ *
+ * 注意：对于 SSL 连接，此函数会自动检测并通过 sendErrorAsync()
+ * 将错误响应放入异步队列（工作线程安全），而非直接调用 sendAll()。
+ * 这是因为：
+ *   1. SSL 对象非线程安全，不能在工作线程中直接操作
+ *   2. sendError 可能从工作线程（ThreadPool）中调用（如 generateGetResponse）
  */
 void sendError(int fd, int code, const std::string& message);
+
+/**
+ * @brief 异步发送 HTTP 错误响应（通过响应队列，工作线程安全）
+ * @param fd      客户端连接的文件描述符
+ * @param code    HTTP 状态码
+ * @param message 状态消息
+ *
+ * 构造完整的 HTTP 错误响应并通过 enqueueResponse() 入队，
+ * 由主线程在 processResponse() 中统一发送。
+ *
+ * 此函数在工作线程（ThreadPool）中安全调用，因为：
+ *   1. 文件 I/O（stat/open/mmap）在工作线程中执行（正常）
+ *   2. 构造的响应字符串入队（加锁保护）
+ *   3. 实际的 socket 发送由主线程完成（SSL_write 在主线程安全）
+ *
+ * sendError() 检测到 SSL 连接时会自动调用此函数。
+ */
+void sendErrorAsync(int fd, int code, const std::string& message);
 
 /**
  * @brief 确保完整发送指定长度的数据

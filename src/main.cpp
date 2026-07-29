@@ -24,6 +24,7 @@
 #include "threadpool.h"
 #include "async_response.h"
 #include "utils.h"
+#include "ssl.h"            // SSL 支持：SSLContext — 管理证书和 TLS 上下文
 #include "websocket.h"      // WebSocket 模块：提供 ws_enabled 配置项和 WebSocketManager
 #include <iostream>
 #include <csignal>
@@ -105,6 +106,38 @@ int main(){
 	 */
 	g_ws_enabled = config.getInt("ws_enabled", 1) != 0;
 
+	// ======================== SSL/TLS 配置 ========================
+	/**
+	 * 读取 HTTPS 相关配置项：
+	 *   - ssl_port：HTTPS 监听端口（默认 8443，设为 0 则禁用 HTTPS）
+	 *   - ssl_cert：SSL 证书文件路径（PEM 格式）
+	 *   - ssl_key：SSL 私钥文件路径（PEM 格式，无密码保护）
+	 *
+	 * SSLContext 在栈上创建，生命周期覆盖整个服务器运行期间。
+	 * 如果 ssl_port 为 0 或证书加载失败，HTTPS 功能被禁用，
+	 * HTTP 服务不受影响。
+	 */
+	int SSL_PORT = config.getInt("ssl_port", 8443);
+	std::string SSL_CERT = config.getString("ssl_cert", "./cert.pem");
+	std::string SSL_KEY = config.getString("ssl_key", "./key.pem");
+
+	SSLContext ssl_ctx;          // SSL 上下文（栈对象，main 返回时析构）
+	bool ssl_enabled = false;    // HTTPS 启用标志
+
+	if (SSL_PORT > 0) {
+		if (ssl_ctx.loadCertificate(SSL_CERT, SSL_KEY)) {
+			ssl_enabled = true;
+			std::cout << "[HTTPS] SSL 证书加载成功，HTTPS 端口: " << SSL_PORT << std::endl;
+		} else {
+			std::cerr << "[HTTPS] SSL 证书加载失败，HTTPS 将不可用" << std::endl;
+			std::cerr << "[HTTPS] 请确保证书文件位于：" << SSL_CERT << " 和 " << SSL_KEY << std::endl;
+			std::cerr << "[HTTPS] 可使用以下命令生成自签名证书：" << std::endl;
+			std::cerr << "[HTTPS]   openssl req -x509 -newkey rsa:2048 -keyout key.pem \\" << std::endl;
+			std::cerr << "[HTTPS]     -out cert.pem -days 365 -nodes \\" << std::endl;
+			std::cerr << "[HTTPS]     -subj \"/C=CN/ST=State/L=City/O=MyOrg/CN=localhost\"" << std::endl;
+		}
+	}
+
 	// ======================== 日志系统 ========================
 	// 初始化单例日志，以追加模式打开 server.log
 	Logger::getInstance().init("./server.log");
@@ -122,6 +155,20 @@ int main(){
 	// ======================== TCP 服务器 ========================
 	TcpServer server;
 	if (!server.init(PORT, poll_queueLength)) return 1;
+
+	// ======================== HTTPS 服务器 ========================
+	/**
+	 * 如果 SSL 证书加载成功且 ssl_port > 0，初始化 HTTPS 监听 socket。
+	 * HTTPS 和 HTTP 共享同一个 epoll 实例，在同一个事件循环中处理。
+	 * 如果初始化失败，程序退出（因为用户明确启用了 HTTPS 但配置有误）。
+	 */
+	if (ssl_enabled) {
+		if (!server.initHttps(SSL_PORT, poll_queueLength, &ssl_ctx)) {
+			std::cerr << "[HTTPS] 初始化失败，程序退出" << std::endl;
+			return 1;
+		}
+		std::cout << "[HTTPS] 服务器启动成功，监听 https://0.0.0.0:" << SSL_PORT << std::endl;
+	}
 
 	// 将 eventfd 注册到 epoll，监听 EPOLLIN 事件
 	// 当工作线程向 eventfd 写入数据时，epoll_wait 会被唤醒

@@ -1,6 +1,8 @@
 CXX = g++
-CXXFLAGS = -std=c++17 -I./include -Wall
-LDFLAGS = -lpthread
+# 使用本地捆绑的 OpenSSL 头文件和库（openssl/ 目录）
+# 如果系统安装了 libssl-dev，可改用 pkg-config: `pkg-config --cflags --libs openssl`
+CXXFLAGS = -std=c++17 -I./include -I./openssl/include -Wall
+LDFLAGS = -lpthread -L./openssl/lib -lssl -lcrypto
 TARGET = server
 SRCS = $(wildcard src/*.cpp)
 OBJS = $(patsubst src/%.cpp, obj/%.o, $(SRCS))

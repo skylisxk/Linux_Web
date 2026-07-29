@@ -1,13 +1,14 @@
 /**
  * @file    tcp_server.h
- * @brief   TCP 服务器主类（基于 epoll 的事件驱动架构）
+ * @brief   TCP 服务器主类（基于 epoll 的事件驱动架构，支持 HTTP/HTTPS）
  *
  * 本文件定义了 TcpServer 类，是整个 Web 服务器的核心调度器。
  * 它负责：
- *   - 创建 TCP 监听 socket，绑定端口，开始监听
+ *   - 创建 TCP 监听 socket（HTTP 和 HTTPS 双端口），绑定端口，开始监听
  *   - 使用 epoll 进行 I/O 多路复用，高效管理大量并发连接
- *   - accept 新连接并创建 HttpConnection 实例
- *   - 事件分发：读事件 -> HttpConnection::handleRead()
+ *   - accept 新连接并创建 HttpConnection 实例（HTTP 或 HTTPS）
+ *   - 事件分发：EPOLLIN -> HttpConnection::handleRead()
+ *              EPOLLOUT -> HttpConnection::handleWrite()（SSL 握手）
  *   - 优雅关闭：停止接受新连接，等待现有连接完成
  *
  * 事件循环架构：
@@ -15,12 +16,14 @@
  *       epoll_wait()           // 等待 I/O 事件（超时 10ms）
  *       tick()                 // 清理超时连接
  *       for each fd:
- *         listen_fd -> accept  // 接受新连接
+ *         listen_fd / ssl_listen_fd -> accept  // 接受新连接
  *         eventfd   -> processResponse()  // 处理异步响应队列
- *         client_fd -> handleRead()       // 处理 HTTP 请求
+ *         client_fd -> EPOLLOUT? handleWrite()（SSL 握手续）
+ *                     -> EPOLLIN?  handleRead()（HTTP/HTTPS 数据）
  *   }
  *
  * 与其他模块的关系：
+ *   - SSLContext：HTTPS 连接的 SSL 上下文（main.cpp 传入，非拥有指针）
  *   - Timer：每次 epoll 迭代调用 tick() 清理空闲连接
  *   - HttpConnection：每个客户端连接的管理单元
  *   - AsyncResponse：通过 eventfd 接收工作线程的响应通知
@@ -32,6 +35,9 @@
 #include <unordered_map>
 #include <functional>
 #include <cstdint>   // uint32_t
+
+// 前向声明 SSL 模块类（避免在头文件中暴露 OpenSSL 头）
+class SSLContext;
 
 /**
  * @class TcpServer
@@ -76,6 +82,19 @@ public:
      *   7. epoll_ctl(EPOLL_CTL_ADD) 将 listen_fd 加入 epoll
      */
     bool init(int port, int queue_length);
+
+    /**
+     * @brief 初始化 HTTPS 监听 socket
+     * @param port         HTTPS 监听端口号
+     * @param queue_length listen() 的 backlog 值
+     * @param ssl_ctx      已加载证书的 SSL 上下文（非拥有指针，生命周期由 main() 管理）
+     * @return true 表示初始化成功，false 表示任一步骤失败
+     *
+     * 初始化流程与 init() 类似，但额外保存 ssl_ctx 指针，
+     * 用于在 accept HTTPS 连接时创建 SSL* 对象。
+     * SSL 监听 socket 与 HTTP 监听 socket 共享同一个 epoll 实例。
+     */
+    bool initHttps(int port, int queue_length, SSLContext* ssl_ctx);
 
     /**
      * @brief 读事件回调类型定义
@@ -141,6 +160,21 @@ public:
     bool addEpollEvent(int fd, uint32_t events);
 
     /**
+     * @brief 修改 epoll 中某个 fd 的监听事件（EPOLL_CTL_MOD）
+     * @param fd     要修改的文件描述符
+     * @param events 新的事件掩码
+     * @return true 表示修改成功
+     *
+     * 用于 SSL 握手期间动态添加/移除 EPOLLOUT 事件：
+     *   - 握手需要发送数据时：EPOLLIN -> EPOLLIN | EPOLLOUT
+     *   - 握手完成后：EPOLLIN | EPOLLOUT -> EPOLLIN
+     */
+    bool modifyEpollEvent(int fd, uint32_t events);
+
+    /** @return HTTPS 功能是否已启用（initHttps 是否已成功调用） */
+    bool isHttpsEnabled() const { return ssl_listen_fd >= 0; }
+
+    /**
      * @brief 优雅关闭服务器
      * @param timeout_sec 等待现有连接完成的最大秒数
      *
@@ -155,12 +189,16 @@ public:
 
 private:
 
-    /** @brief TCP 监听 socket 的文件描述符 */
+    /** @brief HTTP 监听 socket 的文件描述符 */
     int listen_fd = -1;
+    /** @brief HTTPS 监听 socket 的文件描述符（-1 表示未启用 HTTPS） */
+    int ssl_listen_fd = -1;
     /** @brief epoll 实例的文件描述符 */
     int epoll_fd = -1;
     /** @brief 事件循环运行标志 */
     bool running = true;
+    /** @brief SSL 上下文指针（非拥有，由 main() 中的 SSLContext 对象管理生命周期） */
+    SSLContext* ssl_ctx = nullptr;
 
     /**
      * @brief 客户端连接哈希表
